@@ -1,3 +1,5 @@
+use std::collections::{HashMap, HashSet, VecDeque};
+
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -51,32 +53,16 @@ fn kind(row: &Value) -> Result<&str> {
     row["type"].as_str().context("record type missing")
 }
 
-fn injected_user_block(role: &str, text: &str) -> bool {
-    if role != "user" {
-        return false;
-    }
-    let text = text.trim();
-    (text.starts_with("<environment_context>") && text.ends_with("</environment_context>"))
-        || (text.starts_with("<permissions instructions>")
-            && text.ends_with("</permissions instructions>"))
-        || (text.starts_with("<task-notification>") && text.ends_with("</task-notification>"))
-        || (text.starts_with("# AGENTS.md instructions")
-            && text.contains("<INSTRUCTIONS>")
-            && text.ends_with("</INSTRUCTIONS>"))
-}
-
-fn conversation_text(role: &str, content: &Value) -> Result<Option<String>> {
+fn conversation_text(content: &Value) -> Result<Option<String>> {
     if let Some(body) = content.as_str() {
-        return Ok((!injected_user_block(role, body)).then(|| body.into()));
+        return Ok(Some(body.into()));
     }
     let mut blocks = Vec::new();
     for block in content.as_array().context("unsupported message content")? {
         match kind(block)? {
             "text" | "input_text" | "output_text" => {
                 let text = block["text"].as_str().context("missing text block body")?;
-                if !injected_user_block(role, text) {
-                    blocks.push(text);
-                }
+                blocks.push(text);
             }
             "tool_use"
             | "tool_result"
@@ -123,7 +109,7 @@ fn claude(parsed: &mut Transcript, row: &Value, line: usize) -> Result<()> {
                 msg["role"].as_str().is_none_or(|r| r == role),
                 "conflicting Claude message role"
             );
-            if let Some(body) = conversation_text(role, &msg["content"])? {
+            if let Some(body) = conversation_text(&msg["content"])? {
                 let mut entry = Entry::new(role, body, row, line);
                 entry.native_id = field(row, "uuid");
                 entry.model = field(msg, "model");
@@ -166,7 +152,105 @@ fn claude(parsed: &mut Transcript, row: &Value, line: usize) -> Result<()> {
 struct CodexState {
     legacy: bool,
     model: Option<String>,
-    events: Vec<Entry>,
+    mirrors: Mirrors,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Stream {
+    Response,
+    Event,
+}
+
+impl Stream {
+    fn opposite(self) -> Self {
+        match self {
+            Self::Response => Self::Event,
+            Self::Event => Self::Response,
+        }
+    }
+}
+
+#[derive(Default)]
+struct Mirrors {
+    by_id: HashMap<(String, Vec<u8>, Stream), VecDeque<usize>>,
+    adjacent: VecDeque<(Stream, usize)>,
+    paired: HashSet<usize>,
+}
+
+impl Mirrors {
+    fn push(&mut self, messages: &mut Vec<Entry>, stream: Stream, mut entry: Entry) {
+        if self
+            .adjacent
+            .front()
+            .is_some_and(|(_, i)| messages[*i].digest != entry.digest)
+        {
+            self.adjacent.clear();
+        }
+        let mut mirror = None;
+        if let Some(id) = &entry.native_id {
+            let key = (id.clone(), entry.digest.clone(), stream.opposite());
+            if let Some(indices) = self.by_id.get_mut(&key) {
+                while let Some(index) = indices.pop_front() {
+                    if !self.paired.contains(&index) {
+                        mirror = Some(index);
+                        break;
+                    }
+                }
+                if indices.is_empty() {
+                    self.by_id.remove(&key);
+                }
+            }
+        }
+        while self
+            .adjacent
+            .front()
+            .is_some_and(|(_, i)| self.paired.contains(i))
+        {
+            self.adjacent.pop_front();
+        }
+        if mirror.is_none()
+            && let Some(&(other, index)) = self.adjacent.front()
+        {
+            let prior = &messages[index];
+            if other != stream
+                && prior
+                    .native_id
+                    .as_ref()
+                    .zip(entry.native_id.as_ref())
+                    .is_none_or(|(a, b)| a == b)
+            {
+                self.adjacent.pop_front();
+                mirror = Some(index);
+            }
+        }
+        if let Some(index) = mirror {
+            self.paired.insert(index);
+            if stream == Stream::Response {
+                let earlier = &mut messages[index];
+                entry.timestamp = entry.timestamp.or_else(|| earlier.timestamp.take());
+                entry.model = entry.model.or_else(|| earlier.model.take());
+                entry.native_id = entry.native_id.or_else(|| earlier.native_id.take());
+                *earlier = entry;
+            }
+        } else {
+            let index = messages.len();
+            if let Some(id) = &entry.native_id {
+                self.by_id
+                    .entry((id.clone(), entry.digest.clone(), stream))
+                    .or_default()
+                    .push_back(index);
+            }
+            self.adjacent.push_back((stream, index));
+            messages.push(entry);
+        }
+    }
+}
+
+fn codex_id(payload: &Value) -> Result<&str> {
+    payload["id"]
+        .as_str()
+        .filter(|id| !id.trim().is_empty())
+        .context("Codex session id missing")
 }
 
 impl CodexState {
@@ -177,7 +261,7 @@ impl CodexState {
             && row["id"].is_string()
         {
             self.legacy = true;
-            parsed.native_id = field(row, "id");
+            parsed.native_id = Some(codex_id(row)?.into());
             parsed.start = field(row, "timestamp");
             parsed.project = field(row, "cwd");
             return Ok(());
@@ -192,19 +276,19 @@ impl CodexState {
         };
         match record {
             "session_meta" => {
+                let id = codex_id(payload)?;
+                ensure!(
+                    parsed.native_id.as_deref().is_none_or(|first| first == id),
+                    "multiple Codex session IDs in one file"
+                );
                 if parsed.native_id.is_none() {
-                    parsed.native_id = Some(
-                        payload["id"]
-                            .as_str()
-                            .filter(|s| !s.is_empty())
-                            .context("session_meta id missing")?
-                            .into(),
-                    );
+                    parsed.native_id = Some(id.into());
                     parsed.project = field(payload, "cwd");
                     parsed.start = field(payload, "timestamp").or_else(|| field(row, "timestamp"));
                 }
             }
             "turn_context" => {
+                self.mirrors = Mirrors::default();
                 self.model = field(payload, "model").or(self.model.take());
                 parsed.project = parsed.project.take().or_else(|| field(payload, "cwd"));
             }
@@ -216,11 +300,12 @@ impl CodexState {
                         "system" | "developer" | "tool" => return Ok(()),
                         _ => bail!("unsupported message role {role}"),
                     }
-                    if let Some(body) = conversation_text(role, &payload["content"])? {
+                    if let Some(body) = conversation_text(&payload["content"])? {
                         let mut entry = Entry::new(role, body, row, line);
                         entry.model = field(payload, "model").or_else(|| self.model.clone());
                         entry.native_id = field(payload, "id");
-                        parsed.messages.push(entry);
+                        self.mirrors
+                            .push(&mut parsed.messages, Stream::Response, entry);
                     }
                 }
                 "reasoning"
@@ -245,19 +330,15 @@ impl CodexState {
                     let body = payload["message"]
                         .as_str()
                         .context("event message body missing")?;
-                    if injected_user_block(role, body) {
-                        return Ok(());
-                    }
                     let mut entry = Entry::new(role, body.into(), row, line);
                     entry.model = self.model.clone();
-                    self.events.push(entry);
+                    entry.native_id = field(payload, "item_id").or_else(|| field(payload, "id"));
+                    self.mirrors
+                        .push(&mut parsed.messages, Stream::Event, entry);
                 }
+                "task_started" | "task_complete" | "turn_started" | "turn_complete"
+                | "turn_aborted" => self.mirrors = Mirrors::default(),
                 "token_count"
-                | "task_started"
-                | "task_complete"
-                | "turn_started"
-                | "turn_complete"
-                | "turn_aborted"
                 | "agent_reasoning"
                 | "agent_reasoning_raw_content"
                 | "item_started"
@@ -320,9 +401,6 @@ pub(crate) fn parse(provider: Provider, complete: &[u8]) -> Result<Transcript> {
             Provider::Codex => codex.record(&mut parsed, &row, line),
         }
         .with_context(|| format!("line {line}"))?;
-    }
-    if provider == Provider::Codex && parsed.messages.is_empty() {
-        parsed.messages = codex.events;
     }
     ensure!(
         parsed.messages.is_empty() || parsed.native_id.is_some(),

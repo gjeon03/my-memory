@@ -339,3 +339,179 @@ fn bounded_snapshots_and_unrecognized_database() -> Result<()> {
     );
     Ok(())
 }
+
+fn codex_event(role: &str, body: &str) -> serde_json::Value {
+    let kind = if role == "user" {
+        "user_message"
+    } else {
+        "agent_message"
+    };
+    json!({"type":"event_msg", "payload":{"type":kind, "message":body}})
+}
+
+#[test]
+fn mixed_codex_streams_pair_one_to_one_and_preserve_append_prefix() -> Result<()> {
+    let mut f = Fixture::new(Provider::Codex)?;
+    let mut rows = vec![
+        json!({"type":"session_meta","payload":{"id":"mixed"}}),
+        codex_event("user", "event only"),
+    ];
+    let file = f.file();
+    write(&file, &rows)?;
+    assert_eq!(f.archive.collect(f.id, false)?.messages_added, 1);
+    let session_id = f.archive.sessions(&SessionFilter::default())?[0].id.clone();
+    let initial = f.archive.messages(&session_id, 0, 10)?;
+    rows.extend([
+        codex("assistant", "canonical only"),
+        codex_event("user", "again"),
+        codex_event("user", "again"),
+        codex("user", "again"),
+        codex("user", "again"),
+        codex("assistant", "done"),
+        codex_event("assistant", "done"),
+        codex("user", "again"),
+        codex_event("assistant", "finish"),
+    ]);
+    write(&file, &rows)?;
+    assert_eq!(f.archive.collect(f.id, false)?.messages_added, 6);
+    let saved = f.archive.messages(&session_id, 0, 20)?;
+    assert_eq!(saved[0], initial[0]);
+    let bodies: Vec<_> = saved.iter().map(|m| m.body.as_str()).collect();
+    assert_eq!(
+        bodies,
+        [
+            "event only",
+            "canonical only",
+            "again",
+            "again",
+            "done",
+            "again",
+            "finish"
+        ]
+    );
+    assert_eq!(f.archive.sessions(&SessionFilter::default())?.len(), 1);
+    rows.push(codex("assistant", "finish"));
+    write(&file, &rows)?;
+    assert_eq!(f.archive.collect(f.id, false)?.messages_added, 0);
+    assert_eq!(f.archive.messages(&session_id, 0, 20)?, saved);
+    Ok(())
+}
+
+#[test]
+fn codex_mirrors_respect_ids_and_turn_boundaries() -> Result<()> {
+    let mut f = Fixture::new(Provider::Codex)?;
+    let mut first = codex_event("user", "same");
+    first["payload"]["item_id"] = json!("msg1");
+    let mut same = codex("user", "same");
+    same["payload"]["id"] = json!("msg1");
+    let mut distinct = same.clone();
+    distinct["payload"]["id"] = json!("msg2");
+    let mut explicit_event = codex_event("user", "same");
+    explicit_event["payload"]["item_id"] = json!("msg3");
+    let rows = [
+        json!({"type":"session_meta","payload":{"id":"turns"}}),
+        first,
+        codex("assistant", "between"),
+        same,
+        distinct,
+        explicit_event,
+        json!({"type":"event_msg","payload":{"type":"task_complete"}}),
+        codex("user", "same"),
+    ];
+    write(&f.file(), &rows)?;
+    let report = f.archive.collect(f.id, false)?;
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert_eq!(report.messages_added, 5);
+    let id = &f.archive.sessions(&SessionFilter::default())?[0].id;
+    let saved = f.archive.messages(id, 0, 20)?;
+    let bodies: Vec<_> = saved.iter().map(|m| m.body.as_str()).collect();
+    assert_eq!(bodies, ["same", "between", "same", "same", "same"]);
+    Ok(())
+}
+
+#[test]
+fn human_text_resembling_metadata_is_retained() -> Result<()> {
+    let xml =
+        "  <environment_context>\n<capture>pasted by user</capture>\n</environment_context>  ";
+    let permissions = "<permissions instructions>example</permissions instructions>";
+    let instructions = "# AGENTS.md instructions\n<INSTRUCTIONS>Example</INSTRUCTIONS>";
+    for provider in [Provider::Claude, Provider::Codex] {
+        let mut f = Fixture::new(provider)?;
+        let records = match provider {
+            Provider::Claude => vec![
+                claude("user", xml),
+                json!({"type":"user","sessionId":"same-id","message":{"role":"user","content":permissions}}),
+                claude("user", instructions),
+                json!({"type":"user","isMeta":true,"message":{"content":"provider metadata"}}),
+            ],
+            Provider::Codex => vec![
+                json!({"type":"session_meta","payload":{"id":"xml-session"}}),
+                codex("user", xml),
+                codex_event("user", permissions),
+                codex("user", instructions),
+                json!({"type":"response_item","payload":{"type":"message","role":"system","content":"provider metadata"}}),
+            ],
+        };
+        write(&f.file(), &records)?;
+        assert_eq!(f.archive.collect(f.id, false)?.messages_added, 3);
+        let id = &f.archive.sessions(&SessionFilter::default())?[0].id;
+        let saved = f.archive.messages(id, 0, 20)?;
+        assert_eq!(
+            saved.iter().map(|m| m.body.as_str()).collect::<Vec<_>>(),
+            [xml, permissions, instructions]
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn invalid_codex_headers_rollback_the_whole_snapshot() -> Result<()> {
+    let mut f = Fixture::new(Provider::Codex)?;
+    let header = json!({"type":"session_meta","payload":{"id":"first"}});
+    let original = [header.clone(), codex("user", "already archived")];
+    let file = f.file();
+    write(&file, &original)?;
+    assert_eq!(f.archive.collect(f.id, false)?.messages_added, 1);
+    let db = Connection::open(f.data.join("archive.sqlite3"))?;
+    let checkpoint = || {
+        db.query_row(
+            "SELECT stamp,complete_bytes,prefix_hash FROM checkpoint",
+            [],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, Vec<u8>>(2)?,
+                ))
+            },
+        )
+    };
+    let saved = checkpoint()?;
+    let id = &f.archive.sessions(&SessionFilter::default())?[0].id;
+    for bad in [json!({"id":"different"}), json!({}), json!({"id":"   "})] {
+        let mut rows = original.to_vec();
+        rows.extend([
+            codex("assistant", "not committed"),
+            json!({"type":"session_meta","payload":bad}),
+        ]);
+        write(&file, &rows)?;
+        assert!(!f.archive.collect(f.id, false)?.errors.is_empty());
+        assert_eq!(checkpoint()?, saved);
+        assert_eq!(f.archive.messages(id, 0, 10)?.len(), 1);
+    }
+    write(
+        &file,
+        &[
+            json!({"id":"","timestamp":"2025-09-01T00:00:00Z"}),
+            json!({"type":"message","role":"user","content":"legacy"}),
+        ],
+    )?;
+    assert!(!f.archive.collect(f.id, false)?.errors.is_empty());
+    assert_eq!(checkpoint()?, saved);
+    let mut valid = original.to_vec();
+    valid.extend([header, codex("assistant", "now saved")]);
+    write(&file, &valid)?;
+    assert_eq!(f.archive.collect(f.id, false)?.messages_added, 1);
+    assert!(f.archive.sources()?[0].error.is_none());
+    Ok(())
+}
