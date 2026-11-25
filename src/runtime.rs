@@ -1,5 +1,4 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -286,7 +285,9 @@ fn relevant_event(event: &notify::Event, data_dir: &Path) -> bool {
 
 struct Collector {
     archive: Archive,
-    watcher: Result<RecommendedWatcher, String>,
+    watcher: Option<RecommendedWatcher>,
+    wake: mpsc::Sender<Wake>,
+    data_dir: PathBuf,
     watched: HashMap<PathBuf, (u64, u64)>,
     queued: Arc<AtomicBool>,
     events: Events,
@@ -302,30 +303,106 @@ impl Collector {
         stopped: Arc<AtomicBool>,
         data_dir: PathBuf,
     ) -> Self {
-        let queued = Arc::new(AtomicBool::default());
-        let flag = queued.clone();
-        let watcher =
-            notify::recommended_watcher(move |event: notify::Result<notify::Event>| match event {
-                Ok(event) if relevant_event(&event, &data_dir) => {
-                    if !flag.swap(true, Ordering::AcqRel) {
-                        let _ = wake.send(Wake::Changed);
-                    }
-                }
-                Err(error) => {
-                    let _ = wake.send(Wake::WatchError(error.to_string()));
-                }
-                _ => {}
-            })
-            .map_err(|e| e.to_string());
         Self {
             archive,
-            watcher,
+            watcher: None,
+            wake,
+            data_dir,
             watched: HashMap::new(),
-            queued,
+            queued: Arc::new(AtomicBool::default()),
             events,
             stopped,
             reports: HashMap::new(),
         }
+    }
+
+    fn new_watcher(&self) -> notify::Result<RecommendedWatcher> {
+        let flag = self.queued.clone();
+        let wake = self.wake.clone();
+        let data_dir = self.data_dir.clone();
+        notify::recommended_watcher(move |event: notify::Result<notify::Event>| match event {
+            Ok(event) if relevant_event(&event, &data_dir) => {
+                if !flag.swap(true, Ordering::AcqRel) {
+                    let _ = wake.send(Wake::Changed);
+                }
+            }
+            Err(error) => {
+                let _ = wake.send(Wake::WatchError(error.to_string()));
+            }
+            _ => {}
+        })
+    }
+
+    fn update_watches(&mut self, active: &HashSet<PathBuf>) -> BTreeMap<PathBuf, String> {
+        let mut errors = BTreeMap::new();
+        let identity = |path: &Path| -> Result<(u64, u64)> {
+            let metadata = crate::ingest::open_root(path)?.metadata()?;
+            Ok((metadata.dev(), metadata.ino()))
+        };
+        let mut desired = HashMap::new();
+        for path in active {
+            match identity(path) {
+                Ok(id) => {
+                    desired.insert(path.clone(), id);
+                }
+                Err(e) => {
+                    errors.insert(path.clone(), format!("폴더 경로 확인 필요 · {e:#}"));
+                }
+            }
+        }
+        if desired == self.watched {
+            return errors;
+        }
+        // Dropping the stream also removes registrations whose old paths no longer resolve.
+        self.watcher = None;
+        self.watched.clear();
+        if desired.is_empty() {
+            return errors;
+        }
+        let mut watcher = match self.new_watcher() {
+            Ok(watcher) => watcher,
+            Err(e) => {
+                for path in desired.keys() {
+                    errors.insert(path.clone(), e.to_string());
+                }
+                return errors;
+            }
+        };
+        let mut registered = HashMap::new();
+        for (path, id) in &desired {
+            let mut add = || -> Result<()> {
+                anyhow::ensure!(
+                    identity(path)? == *id,
+                    "감시 등록 전 폴더가 변경되었습니다."
+                );
+                watcher.watch(path, RecursiveMode::Recursive)?;
+                Ok(())
+            };
+            match add() {
+                Ok(()) => {
+                    registered.insert(path.clone(), *id);
+                }
+                Err(e) => {
+                    errors.insert(path.clone(), format!("{e:#}"));
+                }
+            }
+        }
+        // notify accepts paths rather than descriptors. Recheck before keeping the new stream.
+        if registered
+            .iter()
+            .any(|(p, id)| identity(p).ok().as_ref() != Some(id))
+        {
+            for path in registered.keys() {
+                errors.insert(
+                    path.clone(),
+                    "감시 등록 중 경로가 변경되어 재확인이 필요합니다.".into(),
+                );
+            }
+        } else {
+            self.watcher = Some(watcher);
+            self.watched = registered;
+        }
+        errors
     }
 
     fn run(&mut self, rx: mpsc::Receiver<Wake>) {
@@ -393,46 +470,7 @@ impl Collector {
             .filter(|s| s.enabled)
             .map(|s| s.path.clone())
             .collect();
-        let mut watch_errors = BTreeMap::new();
-        let identities: HashMap<_, _> = active
-            .iter()
-            .filter_map(|path| {
-                let m = fs::symlink_metadata(path).ok()?;
-                m.is_dir().then(|| (path.clone(), (m.dev(), m.ino())))
-            })
-            .collect();
-        for path in active.iter().filter(|p| !identities.contains_key(*p)) {
-            watch_errors.insert(path.clone(), "폴더 경로를 확인해 주세요.".into());
-        }
-        match &mut self.watcher {
-            Ok(watcher) => {
-                self.watched.retain(|path, id| {
-                    if identities.get(path) == Some(id) {
-                        return true;
-                    }
-                    let _ = watcher.unwatch(path);
-                    false
-                });
-                for (path, identity) in identities {
-                    if self.watched.contains_key(&path) {
-                        continue;
-                    }
-                    match watcher.watch(&path, RecursiveMode::Recursive) {
-                        Ok(()) => {
-                            self.watched.insert(path, identity);
-                        }
-                        Err(e) => {
-                            watch_errors.insert(path, e.to_string());
-                        }
-                    }
-                }
-            }
-            Err(e) => {
-                for path in active {
-                    watch_errors.insert(path, e.clone());
-                }
-            }
-        }
+        let watch_errors = self.update_watches(&active);
         let mut failures = HashMap::new();
         for source in sources.iter().filter(|s| s.enabled) {
             if self.stopped.load(Ordering::Acquire) {

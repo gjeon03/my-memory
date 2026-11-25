@@ -155,3 +155,29 @@ fn registration_requires_a_real_source_and_empty_archive_stays_empty() -> Result
     ensure!(query_count(&runtime, "opted in", 2)? == 1);
     Ok(())
 }
+
+#[test]
+fn changed_ancestor_invalidates_watch_even_if_leaf_identity_is_preserved() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let data = temp.path().join("archive");
+    let parent = temp.path().join("parent");
+    let root = parent.join("source");
+    fs::create_dir_all(&root)?;
+    append(&root, "archived while connected")?;
+    let mut db = Archive::open(&data)?;
+    db.add_source(Provider::Claude, &root)?;
+    drop(db);
+    let runtime = Runtime::start(&data, || {})?;
+    snapshot(&runtime, |s| {
+        s.watching.len() == 1 && s.sources[0].session_count == 1
+    })?;
+    let moved = temp.path().join("renamed");
+    fs::rename(&parent, &moved)?;
+    std::os::unix::fs::symlink(&moved, &parent)?;
+    runtime.command(Command::Rescan)?;
+    snapshot(&runtime, |s| {
+        s.watching.is_empty() && !s.watch_errors.is_empty() && s.sources[0].error.is_some()
+    })?;
+    ensure!(query_count(&runtime, "archived while connected", 1)? == 1);
+    Ok(())
+}

@@ -67,3 +67,67 @@ fn successive_queries_and_hit_on_second_transcript_page() -> Result<()> {
     ensure!(app.filtered().count() == 0 && app.session.is_none() && app.messages.is_empty());
     Ok(())
 }
+
+#[test]
+fn catalog_refresh_preserves_browsing_and_narrow_search_shows_both_results() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let data = temp.path().join("archive");
+    let root = temp.path().join("source");
+    fs::create_dir(&root)?;
+    let add = |n: usize| -> Result<()> {
+        let body = if n < 2 {
+            format!("Visible result {n} {}", "This synthetic conversation wraps onto a second line in the narrow search results. ".repeat(2))
+        } else {
+            format!("Other session {n}")
+        };
+        let record = serde_json::json!({"sessionId":format!("synthetic-{n}"),"type":"user","message":{"role":"user","content":body}});
+        fs::write(root.join(format!("{n}.jsonl")), format!("{record}\n"))?;
+        Ok(())
+    };
+    for n in 0..26 {
+        add(n)?;
+    }
+    let mut db = Archive::open(&data)?;
+    db.add_source(Provider::Claude, &root)?;
+    drop(db);
+    let ctx = Context::default();
+    let mut app = MemoryApp::new(&ctx, &data)?;
+    wait_for(&mut app, |a| {
+        a.catalog.len() == 26 && !a.messages.is_empty()
+    })?;
+    let selected = app.session.clone();
+    app.list_page = 1;
+    add(26)?;
+    app.command(Command::Rescan);
+    wait_for(&mut app, |a| a.catalog.len() == 27)?;
+    ensure!(app.session == selected && app.list_page == 1);
+
+    app.text = "Visible result".into();
+    app.refresh_search();
+    wait_for(&mut app, |a| !a.search_busy && a.hits.len() == 2)?;
+    let render = || egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(920., 640.),
+        )),
+        ..Default::default()
+    };
+    let mut output = ctx.run_ui(render(), |ui| {
+        Panel::top("bar").exact_size(48.).show(ui, |_| {});
+        CentralPanel::default()
+            .frame(frame(CANVAS, 20, 18))
+            .show(ui, |ui| app.search_view(ui));
+    });
+    output.textures_delta.clear();
+    for hit in &app.hits {
+        let visible = output.shapes.iter().any(|shape| {
+            if let egui::Shape::Text(text) = &shape.shape {
+                return text.galley.text() == hit.excerpt
+                    && shape.clip_rect.contains_rect(text.visual_bounding_rect());
+            }
+            false
+        });
+        ensure!(visible, "search result clipped at 920×640: {}", hit.excerpt);
+    }
+    Ok(())
+}

@@ -114,16 +114,22 @@ impl MemoryApp {
         self.messages.clear();
         self.refresh_transcript();
     }
-    fn sync_selection(&mut self) {
+    fn sync_selection(&mut self, reveal_selected: bool) {
         let visible: Vec<_> = self.filtered().map(|s| s.id.clone()).collect();
         if let Some(index) = visible
             .iter()
             .position(|s| Some(s) == self.session.as_ref())
         {
-            self.list_page = index / PAGE;
+            self.list_page = if reveal_selected {
+                index / PAGE
+            } else {
+                self.list_page.min(visible.len().saturating_sub(1) / PAGE)
+            };
         } else if let Some(first) = visible.first() {
+            self.list_page = 0;
             self.select(first.clone(), None);
         } else {
+            self.list_page = 0;
             self.session = None;
             self.messages.clear();
             *self.generations.entry(QueryKind::Transcript).or_default() += 1;
@@ -144,7 +150,7 @@ impl MemoryApp {
         self.hits.clear();
         self.hit_index = 0;
         self.hit_limit = PAGE;
-        self.sync_selection();
+        self.sync_selection(true);
         self.refresh_search();
     }
     fn listen(&mut self) {
@@ -175,7 +181,7 @@ impl MemoryApp {
                     match result {
                         Ok(Answer::Catalog(rows)) => {
                             self.catalog = rows;
-                            self.sync_selection();
+                            self.sync_selection(false);
                         }
                         Ok(Answer::Search(rows)) => {
                             if let Some(selected) = self.hits.get(self.hit_index)

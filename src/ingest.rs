@@ -17,7 +17,7 @@ const DIR: OFlags = OFlags::RDONLY
     .union(OFlags::DIRECTORY)
     .union(OFlags::NOFOLLOW);
 
-fn open_root(path: &Path) -> Result<File> {
+pub(crate) fn open_root(path: &Path) -> Result<File> {
     ensure!(path.is_absolute(), "expected a registered absolute path");
     let mut dir = File::open("/")?;
     for component in path.components() {
