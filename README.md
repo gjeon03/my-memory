@@ -23,6 +23,7 @@
 | 문서 | 내용 |
 | --- | --- |
 | [제품 기획](docs/superpowers/specs/2026-11-25-local-conversation-memory-design.md) | 요구사항, 사용자 흐름, MVP, 수용 기준 |
+| [사용자 흐름](docs/user-flows.md) | 연결·수집·정리·검색·AI 조회의 행동과 상태, 정리 결과 형태 비교 |
 | [구조 제안](docs/architecture.md) | 수집·보관·검색·MCP·정리의 책임과 실패 처리 |
 | [오픈소스 검토](docs/research/oss-assessment.md) | Wake·AI Session Export·Quorum의 근거와 검증 과제 |
 | [결정 기록](docs/decisions.md) | 사용자 확정 방향과 기술 제안 구분 |
