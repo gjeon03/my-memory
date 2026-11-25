@@ -20,31 +20,40 @@ cd "$(dirname "$0")/.."
 project_dir=$(pwd -P)
 dist="$project_dir/dist"
 bundle_name='My Memory.app'
-bundle="$dist/$bundle_name"
 bundle_id=local.mymemory.app
 
-for directory in "$dist" "$bundle" "$bundle/Contents" "$bundle/Contents/MacOS"; do
-  if [ -L "$directory" ] || { [ -e "$directory" ] && [ ! -d "$directory" ]; }; then
-    printf 'Not a regular directory: %s\n' "$directory" >&2
-    exit 1
-  fi
-done
-
-info="$bundle/Contents/Info.plist"
-executable="$bundle/Contents/MacOS/my-memory"
-if [ -d "$bundle" ]; then
-  for path in "$info" "$executable"; do
-    if [ -L "$path" ] || [ ! -f "$path" ]; then
-      printf 'Cannot update an unrecognized bundle: %s\n' "$bundle" >&2
+validate_destination() {
+  destination="$dist/$bundle_name"
+  for directory in "$dist" "$destination" "$destination/Contents" "$destination/Contents/MacOS"; do
+    if [ -L "$directory" ] || { [ -e "$directory" ] && [ ! -d "$directory" ]; }; then
+      printf 'Not a regular directory: %s\n' "$directory" >&2
       exit 1
     fi
   done
-  if [ "$(plutil -extract CFBundleIdentifier raw -o - "$info")" != "$bundle_id" ]; then
-    printf 'Cannot replace a different application: %s\n' "$bundle" >&2
+
+  if [ -d "$destination" ]; then
+    for path in "$destination/Contents/Info.plist" "$destination/Contents/MacOS/my-memory"; do
+      if [ -L "$path" ] || [ ! -f "$path" ]; then
+        printf 'Cannot update an unrecognized bundle: %s\n' "$destination" >&2
+        exit 1
+      fi
+    done
+    if [ "$(plutil -extract CFBundleIdentifier raw -o - "$destination/Contents/Info.plist")" != "$bundle_id" ]; then
+      printf 'Cannot replace a different application: %s\n' "$destination" >&2
+      exit 1
+    fi
+  fi
+}
+
+check_output_location() {
+  if [ -L "$dist" ] || [ ! -d "$dist" ] ||
+    [ "$(stat -f '%d:%i' "$dist")" != "$(stat -f '%d:%i' .)" ]; then
+    printf 'The output directory changed during packaging: %s\n' "$dist" >&2
     exit 1
   fi
-fi
+}
 
+validate_destination
 cargo build --release --locked --bin my-memory --target "$target" --target-dir "$project_dir/target"
 binary="$project_dir/target/$target/release/my-memory"
 if [ "$(lipo -archs "$binary")" != "$architecture" ]; then
@@ -56,8 +65,22 @@ version=${package_id##*#}
 version=${version##*@}
 bundle_version=${version%%[-+]*}
 
+# Keep the lock outside dist so replacing dist cannot bypass it.
+lock="$project_dir/target/.my-memory-bundle.lock"
+exec 9>> "$lock"
+if ! lockf -s -t 5 9; then
+  printf 'Cannot acquire the bundle lock: %s\n' "$lock" >&2
+  exit 1
+fi
+
+validate_destination
 mkdir -p "$dist"
-staging_dir=$(mktemp -d "$dist/.my-memory.XXXXXX")
+cd -P "$dist"
+check_output_location
+
+# Relative paths keep staging and cleanup in the directory we opened.
+bundle="./$bundle_name"
+staging_dir=$(mktemp -d ./.my-memory.XXXXXX)
 staged_bundle="$staging_dir/$bundle_name"
 staged_info="$staged_bundle/Contents/Info.plist"
 staged_executable="$staged_bundle/Contents/MacOS/my-memory"
@@ -102,11 +125,13 @@ cat > "$staged_info" <<EOF
 EOF
 plutil -lint "$staged_info" >/dev/null
 
+validate_destination
+check_output_location
 if [ -d "$bundle" ]; then
-  mv -f "$staged_executable" "$executable"
-  mv -f "$staged_info" "$info"
+  mv -f "$staged_executable" "$bundle/Contents/MacOS/my-memory"
+  mv -f "$staged_info" "$bundle/Contents/Info.plist"
 else
   mv "$staged_bundle" "$bundle"
 fi
 
-printf '%s\n' "$bundle"
+printf '%s\n' "$dist/$bundle_name"

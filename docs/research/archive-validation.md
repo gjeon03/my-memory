@@ -4,7 +4,7 @@
 
 ## 환경과 실행 명령
 
-Apple M4 Pro, arm64, 논리 CPU 14개, 메모리 24 GiB, macOS 27.0.1, Xcode 27.1 (27A9275). Rust는 `rustc 1.99.1 (58cf8f9c3 2026-10-13)`, Cargo는 `cargo 1.99.1 (5f94df478 2026-08-07)`를 사용했다.
+Apple M4 Pro, arm64, 논리 CPU 14개, 메모리 24 GiB, macOS 27.0.1, Xcode 27.1 (27A9275). Rust는 `rustc 1.99.1 (58cf8f9c3 2026-10-13)`, Cargo는 `cargo 1.99.1 (5f94df478 2026-08-27)`를 사용했다.
 
 ```sh
 cargo fmt --check
@@ -24,7 +24,7 @@ git diff --check
 
 `c28bfc8`의 `cargo test --locked`에서 보관 통합 13건, 런타임 통합 4건, 화면 상태 2건이 통과했다. 타입 검사·서식·Clippy·빌드도 통과했다. 번들 버전 `0.1.0`, ID `local.mymemory.app`, `Contents/MacOS/my-memory`의 Apple Silicon arm64 Mach-O와 `--help` 출력을 확인했다. Apple Silicon 링커가 붙인 실행 파일의 ad hoc 서명이 있으며 배포용 앱 서명은 수행하지 않았다.
 
-LaunchServices 실행과 유휴 측정에는 기본 Cargo 타깃으로 빌드한 실행 파일 11,714,832바이트를 사용했다. 최종 번들은 동일 소스를 `--target aarch64-apple-darwin`으로 명시해 다시 빌드했다. 최종 실행 파일은 11,714,736바이트, 별도 CLI는 2,796,064바이트다. 공백이 있는 임시 경로에서 타깃 설정을 달리해도 호스트 타깃으로 빌드하며, 재조립할 때 `dist/`의 다른 파일은 보존하고 다른 번들 ID 또는 심볼릭 링크 목적지는 거부하는 것을 확인했다.
+LaunchServices 실행과 유휴 측정에는 기본 Cargo 타깃으로 빌드한 실행 파일 11,714,832바이트를 사용했다. 최종 번들은 동일 소스를 `--target aarch64-apple-darwin`으로 명시해 다시 빌드했다. 최종 실행 파일은 11,714,736바이트, 별도 CLI는 2,796,064바이트다. 공백이 있는 임시 경로에서 타깃 설정을 달리해도 호스트 타깃으로 빌드했고, 재조립 후 `dist/`의 다른 파일을 그대로 유지했다. 빌드·번들 준비 도중 출력 경로를 바꾸는 시험에서 교체된 목적지를 보존했고, 동시 실행 시험에서는 번들이 하나만 생성됐다.
 
 ## 검증 대상
 
