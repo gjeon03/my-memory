@@ -4,6 +4,8 @@
 - This is an independent project. Do not change Pinloom, Runwick, Quorum, their live data, installed applications, or global CLI configuration as an incidental part of this work.
 - Read `docs/decisions.md` and the product spec before architecture or implementation work. Distinguish user decisions, design proposals, documentation claims, source observations, and executed measurements.
 - The project currently contains planning documents only. The user-selected project name is My Memory; it is not a rename of Runwick.
+- Follow the user-mandated order: product planning -> visual/interaction design -> development. Obtain the user's confirmation of planning before design and of design before development. A document review or technical feasibility result does not grant either transition.
+- During planning, documentation and read-only source research are allowed. Fixture code, scaffolding, implementation, upstream builds, and runtime benchmarks belong to development after design confirmation. Preserve future execution plans as plans, not permission to run them now.
 - Prefer existing open-source components. Evaluate Wake as the first foundation candidate; a fork, dependency choice, and UI framework have not been approved or validated yet.
 - Freeze upstream revisions and record applicable license evidence before incorporating source. Keep upstream changes localized and maintain attribution. Do not infer a reuse license from repository visibility.
 - Rust and a lightweight macOS app are the product direction. Electron, a bundled terminal, orchestration, remote execution, automatic model routing, and always-on AI processing are outside the initial scope.
