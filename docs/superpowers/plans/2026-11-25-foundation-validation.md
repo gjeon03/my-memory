@@ -1,5 +1,7 @@
 # My Memory Foundation Validation Plan
 
+> 2026-11-26: 사용자 디자인 확정·개발 지시로 실행이 승인되었다. [격리 검증 결과](../../research/wake-validation.md)와 [기반 결정](../../research/foundation-decision.md)을 기록했고, [보관·검색 구현 계획](2026-11-26-archive-vertical-slice.md)으로 이어 간다. 미실행 검증은 결과 문서에서 별도로 표시했다.
+
 > **For agentic workers:** Use the available `executing-plans` skill to execute this plan task by task. `subagent-driven-development` is an alternative when delegation is explicitly chosen. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Wake를 기반으로 독립적인 로컬 대화 보관 앱을 만들 수 있는지 재현 가능한 근거로 판단하고, 첫 구현의 범위를 고정한다.

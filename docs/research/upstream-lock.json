@@ -1,0 +1,20 @@
+[
+  {
+    "name": "Wake",
+    "url": "https://github.com/iAmCorey/Wake.git",
+    "commit": "58285c9d0fd3bb255e2f29f905eff113a7d4c960",
+    "license_files": ["LICENSE"],
+    "license_evidence": "MIT License, Copyright (c) 2026 Corey Chiu. Workspace Cargo.toml declares MIT; retain the copyright and permission notice in copies or substantial portions.",
+    "reviewed_at": "2026-11-26",
+    "reuse_status": "cleared_for_evaluation"
+  },
+  {
+    "name": "AI Session Export",
+    "url": "https://github.com/grapeot/ai_session_export.git",
+    "commit": "d93574e12b0a70e6f854ad6f65c34b3706c3ef2d",
+    "license_files": [],
+    "license_evidence": "README.md:263–265 states MIT. No tracked LICENSE, COPYING, or NOTICE file; pyproject.toml has no license field. Full license and attribution evidence was not confirmed at this revision.",
+    "reviewed_at": "2026-11-26",
+    "reuse_status": "reference_only"
+  }
+]
