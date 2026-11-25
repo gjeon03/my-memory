@@ -515,3 +515,41 @@ fn invalid_codex_headers_rollback_the_whole_snapshot() -> Result<()> {
     assert!(f.archive.sources()?[0].error.is_none());
     Ok(())
 }
+
+#[test]
+fn codex_adjacent_runs_choose_eligible_opposite_stream() -> Result<()> {
+    let mut f = Fixture::new(Provider::Codex)?;
+    let mut event_a = codex_event("user", "repeat");
+    event_a["payload"]["item_id"] = json!("A");
+    let mut response_b = codex("user", "repeat");
+    response_b["payload"]["id"] = json!("B");
+    let mut response_c = codex("user", "repeat");
+    response_c["payload"]["id"] = json!("C");
+    let mut event_c = codex_event("user", "repeat");
+    event_c["payload"]["item_id"] = json!("C");
+    let mut rows = vec![
+        json!({"type":"session_meta","payload":{"id":"mixed-ids"}}),
+        event_a,
+        response_b,
+    ];
+    let file = f.file();
+    write(&file, &rows)?;
+    assert_eq!(f.archive.collect(f.id, false)?.messages_added, 2);
+    let id = &f.archive.sessions(&SessionFilter::default())?[0].id;
+    let original = f.archive.messages(id, 0, 10)?;
+    rows.push(codex_event("user", "repeat"));
+    write(&file, &rows)?;
+    assert_eq!(f.archive.collect(f.id, false)?.messages_added, 0);
+    assert_eq!(f.archive.messages(id, 0, 10)?, original);
+    rows.extend([response_c, event_c]);
+    write(&file, &rows)?;
+    assert_eq!(f.archive.collect(f.id, false)?.messages_added, 1);
+    let db = Connection::open(f.data.join("archive.sqlite3"))?;
+    let mut stmt =
+        db.prepare("SELECT native_id FROM message WHERE session_id=? ORDER BY sequence")?;
+    let ids: Vec<String> = stmt
+        .query_map([id], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    assert_eq!(ids, ["A", "B", "C"]);
+    Ok(())
+}

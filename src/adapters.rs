@@ -173,18 +173,16 @@ impl Stream {
 #[derive(Default)]
 struct Mirrors {
     by_id: HashMap<(String, Vec<u8>, Stream), VecDeque<usize>>,
-    adjacent: VecDeque<(Stream, usize)>,
+    run_digest: Vec<u8>,
+    adjacent: HashMap<(Stream, bool), VecDeque<usize>>,
     paired: HashSet<usize>,
 }
 
 impl Mirrors {
     fn push(&mut self, messages: &mut Vec<Entry>, stream: Stream, mut entry: Entry) {
-        if self
-            .adjacent
-            .front()
-            .is_some_and(|(_, i)| messages[*i].digest != entry.digest)
-        {
+        if self.run_digest != entry.digest {
             self.adjacent.clear();
+            self.run_digest.clone_from(&entry.digest);
         }
         let mut mirror = None;
         if let Some(id) = &entry.native_id {
@@ -201,27 +199,21 @@ impl Mirrors {
                 }
             }
         }
-        while self
-            .adjacent
-            .front()
-            .is_some_and(|(_, i)| self.paired.contains(i))
-        {
-            self.adjacent.pop_front();
-        }
-        if mirror.is_none()
-            && let Some(&(other, index)) = self.adjacent.front()
-        {
-            let prior = &messages[index];
-            if other != stream
-                && prior
-                    .native_id
-                    .as_ref()
-                    .zip(entry.native_id.as_ref())
-                    .is_none_or(|(a, b)| a == b)
-            {
-                self.adjacent.pop_front();
-                mirror = Some(index);
-            }
+        if mirror.is_none() {
+            let opposite = stream.opposite();
+            mirror = self
+                .adjacent
+                .iter_mut()
+                .filter(|((origin, has_id), _)| {
+                    *origin == opposite && (!*has_id || entry.native_id.is_none())
+                })
+                .filter_map(|(_, indices)| {
+                    while indices.front().is_some_and(|i| self.paired.contains(i)) {
+                        indices.pop_front();
+                    }
+                    indices.front().copied()
+                })
+                .min();
         }
         if let Some(index) = mirror {
             self.paired.insert(index);
@@ -240,7 +232,10 @@ impl Mirrors {
                     .or_default()
                     .push_back(index);
             }
-            self.adjacent.push_back((stream, index));
+            self.adjacent
+                .entry((stream, entry.native_id.is_some()))
+                .or_default()
+                .push_back(index);
             messages.push(entry);
         }
     }
