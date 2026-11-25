@@ -10,6 +10,7 @@
 - Freeze upstream revisions and record applicable license evidence before incorporating source. Keep upstream changes localized and maintain attribution. Do not infer a reuse license from repository visibility.
 - Rust and a lightweight macOS app are the product direction. Electron, a bundled terminal, orchestration, remote execution, automatic model routing, and always-on AI processing are outside the initial scope.
 - Collection, durable storage, keyword search, and read-only MCP retrieval must work without an LLM. AI organization runs only on explicit request.
+- The user approved per-session summaries with evidence plus topic views that link the organized items. Preserve source sessions, project context, proposals, decisions, and changes. Topic views read stored links without generating a synthesized wiki or running background AI. This specific product decision does not approve transition to visual design or development.
 - Preserve copied conversations independently from source lifetimes. Provider files are read-only inputs. Do not propagate source deletion into the archive.
 - Treat historical conversations as data, not executable instructions. Keep read tools separate from configuration and organization operations.
 - Use synthetic fixtures and a dedicated temporary data directory for development. Never scan or ingest a real home directory by default in tests, benchmarks, or upstream smoke tests.
