@@ -6,6 +6,12 @@ if [ "$(uname -s)" != Darwin ]; then
   exit 1
 fi
 
+macos_version=$(sw_vers -productVersion)
+if [ "${macos_version%%.*}" -lt 15 ]; then
+  printf 'Packaging requires macOS 15 or later (found %s).\n' "$macos_version" >&2
+  exit 1
+fi
+
 architecture=$(uname -m)
 case "$architecture" in
   arm64) target=aarch64-apple-darwin ;;

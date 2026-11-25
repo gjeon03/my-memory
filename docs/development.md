@@ -12,7 +12,7 @@
 
 ## 실행 명령
 
-macOS에서 Rust/Cargo와 Xcode Command Line Tools로 빌드한다. 아래 명령은 저장소 루트에서 실행한다.
+로컬 번들 스크립트는 파일 디스크립터를 잠그는 `lockf`를 사용하므로 macOS 15 이상에서 실행한다. 번들 빌드에는 Rust/Cargo와 Xcode Command Line Tools가 필요하다. 실제 앱 실행은 Apple Silicon의 macOS 27.0.1에서 검증했으며 최소 실행 버전은 추가 검증이 필요하다. 아래 명령은 저장소 루트에서 실행한다.
 
 ```sh
 ./scripts/bundle-macos.sh

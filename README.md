@@ -10,7 +10,7 @@
 
 ## 앱 실행
 
-macOS에서 Rust/Cargo와 Xcode Command Line Tools를 준비한 뒤 저장소 루트에서 실행한다. 번들은 `dist/My Memory.app`에 생성되며 Finder에서도 열 수 있다.
+로컬 번들을 빌드하려면 macOS 15 이상, Rust/Cargo, Xcode Command Line Tools가 필요하다. 저장소 루트에서 실행하면 `dist/My Memory.app`이 생성되며 Finder에서도 열 수 있다.
 
 ```sh
 ./scripts/bundle-macos.sh
