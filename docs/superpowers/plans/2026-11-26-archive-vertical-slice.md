@@ -95,8 +95,10 @@ cargo run --bin my-memory -- --data-dir .local/demo
 - [x] Bundle a local unsigned `dist/My Memory.app` with unique `local.mymemory.app` identity and the native binary. No /Applications installation, login item, signing/notarization, auto-update, or network publish.
 - [x] Record Rust/macOS versions, exact build/test commands, source fixture contracts, runtime process/idle sampling and archive search benchmark. Performance values are observations with sample size/duration, not battery promises. Use 100k synthetic messages for search where feasible; specify shortened validation when a 5-minute idle run is not done.
 - [x] Update README with runnable commands, data directory, CLI source formats, stage1 scope and later features. Preserve original planning history but supersede stale current-phase/stop instructions.
-- [ ] Review the entire branch for archive safety and source isolation; fix material findings, re-run covering tests, then final typecheck/lint/test package. Do not modify real user data to prove a test.
-- [ ] Commit verified changes locally with Korean descriptions and English type; no Co-Authored-By/no --no-verify. No remote push. Hand off actual launch path and clearly separate implemented functionality from later stages.
+- [x] Review the entire branch for archive safety and source isolation; fix material findings, re-run covering tests, then final typecheck/lint/test package. Do not modify real user data to prove a test.
+- [x] Commit verified changes locally with Korean descriptions and English type; no Co-Authored-By/no --no-verify. No remote push. Hand off actual launch path and clearly separate implemented functionality from later stages.
+
+Final code: `df42045`; 24 tests pass and the six whole-branch findings passed scoped re-review. The local arm64 bundle was rebuilt from that code. Native visual checks and earlier performance observations retain their measured revision in the validation report.
 
 ## Success boundary
 
