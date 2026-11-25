@@ -1,0 +1,157 @@
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail, ensure};
+use my_memory::runtime::{Answer, Command, Event, Query, Runtime, Snapshot};
+use my_memory::{Archive, Provider, SessionFilter, lock_writer};
+
+const WAIT: Duration = Duration::from_secs(10);
+
+fn append(root: &Path, text: &str) -> Result<()> {
+    let mut out = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(root.join("example.jsonl"))?;
+    let record = serde_json::json!({"sessionId":"runtime-synthetic","type":"user","message":{"role":"user","content":text}});
+    writeln!(out, "{record}")?;
+    Ok(())
+}
+
+fn snapshot(runtime: &Runtime, predicate: impl Fn(&Snapshot) -> bool) -> Result<Snapshot> {
+    let end = Instant::now() + WAIT;
+    while Instant::now() < end {
+        match runtime
+            .events
+            .recv_timeout(end.saturating_duration_since(Instant::now()))?
+        {
+            Event::Collected(s) if predicate(&s) => return Ok(s),
+            Event::Error(e) => bail!("worker error: {e}"),
+            _ => {}
+        }
+    }
+    bail!("collector did not reach the expected state")
+}
+
+fn query_count(runtime: &Runtime, text: &str, generation: u64) -> Result<usize> {
+    runtime.query(
+        generation,
+        Query::Search {
+            text: text.into(),
+            filter: SessionFilter::default(),
+            limit: 8,
+        },
+    )?;
+    let end = Instant::now() + WAIT;
+    loop {
+        match runtime
+            .events
+            .recv_timeout(end.saturating_duration_since(Instant::now()))?
+        {
+            Event::Answer {
+                generation: g,
+                result,
+                ..
+            } if g == generation => match result.map_err(anyhow::Error::msg)? {
+                Answer::Search(hits) => return Ok(hits.len()),
+                _ => bail!("wrong result type"),
+            },
+            Event::Error(e) => bail!("{e}"),
+            _ => {}
+        }
+    }
+}
+
+#[test]
+fn startup_watcher_pause_resume_and_shutdown() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let data = temp.path().join("archive");
+    let root = temp.path().join("input");
+    fs::create_dir(&root)?;
+    append(&root, "startup")?;
+    let mut db = Archive::open(&data)?;
+    let id = db.add_source(Provider::Claude, &root)?;
+    drop(db);
+    let runtime = Runtime::start(&data, || {})?;
+    ensure!(Runtime::start(&data, || {}).is_err());
+    ensure!(lock_writer(&data).is_err());
+    snapshot(&runtime, |s| {
+        s.reports.get(&id).is_some_and(|r| r.messages_added == 1) && s.watching.len() == 1
+    })?;
+    ensure!(query_count(&runtime, "startup", 1)? == 1);
+    append(&root, "observed append")?;
+    snapshot(&runtime, |s| {
+        s.reports.get(&id).is_some_and(|r| r.messages_added == 1)
+    })?;
+    ensure!(query_count(&runtime, "observed", 2)? == 1);
+    runtime.command(Command::SetEnabled(id, false))?;
+    snapshot(&runtime, |s| !s.sources[0].enabled && s.watching.is_empty())?;
+    append(&root, "paused")?;
+    runtime.command(Command::Rescan)?;
+    snapshot(&runtime, |s| !s.sources[0].enabled && s.watching.is_empty())?;
+    ensure!(query_count(&runtime, "paused", 3)? == 0);
+    ensure!(query_count(&runtime, "startup", 4)? == 1);
+    runtime.command(Command::SetEnabled(id, true))?;
+    snapshot(&runtime, |s| s.sources[0].enabled && !s.watching.is_empty())?;
+    ensure!(query_count(&runtime, "paused", 5)? == 1);
+    drop(runtime);
+    let _new_owner = lock_writer(&data).context("worker did not release the lock on shutdown")?;
+    Ok(())
+}
+
+#[test]
+fn missing_root_recovers_on_manual_reconcile_and_keeps_archive() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let data = temp.path().join("archive");
+    let root = temp.path().join("input");
+    fs::create_dir(&root)?;
+    append(&root, "already archived")?;
+    let mut db = Archive::open(&data)?;
+    let id = db.add_source(Provider::Claude, &root)?;
+    db.collect(id, false)?;
+    drop(db);
+    fs::rename(&root, temp.path().join("moved"))?;
+    let runtime = Runtime::start(&data, || {})?;
+    snapshot(&runtime, |s| {
+        s.sources[0].error.is_some() && s.watching.is_empty()
+    })?;
+    ensure!(query_count(&runtime, "already archived", 8)? == 1);
+    fs::create_dir(&root)?;
+    append(&root, "new root")?;
+    runtime.command(Command::Rescan)?;
+    snapshot(&runtime, |s| {
+        s.sources[0].error.is_none() && s.watching.len() == 1
+    })?;
+    ensure!(query_count(&runtime, "new root", 9)? == 1);
+    Ok(())
+}
+
+#[test]
+fn registration_requires_a_real_source_and_empty_archive_stays_empty() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let data = temp.path().join("archive");
+    let root = temp.path().join("explicit");
+    fs::create_dir(&root)?;
+    append(&root, "opted in")?;
+    let runtime = Runtime::start(&data, || {})?;
+    snapshot(&runtime, |s| s.sources.is_empty())?;
+    ensure!(query_count(&runtime, "opted in", 1)? == 0);
+    runtime.command(Command::Register(Provider::Claude, root.join("absent")))?;
+    let end = Instant::now() + WAIT;
+    loop {
+        if let Event::Error(e) = runtime
+            .events
+            .recv_timeout(end.saturating_duration_since(Instant::now()))?
+        {
+            ensure!(e.contains("existing directory"));
+            break;
+        }
+    }
+    runtime.command(Command::Register(Provider::Claude, root))?;
+    snapshot(&runtime, |s| {
+        s.sources.len() == 1 && s.sources[0].session_count == 1
+    })?;
+    ensure!(query_count(&runtime, "opted in", 2)? == 1);
+    Ok(())
+}

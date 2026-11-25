@@ -1,0 +1,389 @@
+mod connections;
+mod records;
+mod search;
+mod theme;
+
+use anyhow::Result;
+use eframe::egui::{self, CentralPanel, Context, Key, Panel, RichText, TextEdit, Ui};
+use my_memory::runtime::{
+    Answer, Command, Event, Query, QueryKind, Runtime, SearchMatch, Snapshot,
+};
+use my_memory::{Message, Provider, Session, SessionFilter};
+use std::{collections::BTreeMap, path::Path};
+use theme::*;
+
+const PAGE: usize = 25;
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum View {
+    Records,
+    Search,
+    Connections,
+}
+
+pub struct MemoryApp {
+    runtime: Runtime,
+    generations: BTreeMap<QueryKind, u64>,
+    snapshot: Option<Snapshot>,
+    collecting: bool,
+    error: Option<String>,
+    catalog: Vec<Session>,
+    filter: SessionFilter,
+    view: View,
+    list_page: usize,
+    session: Option<String>,
+    offset: usize,
+    messages: Vec<Message>,
+    target: Option<usize>,
+    scroll_target: bool,
+    text: String,
+    hits: Vec<SearchMatch>,
+    search_busy: bool,
+    hit_index: usize,
+    hit_limit: usize,
+    from_search: bool,
+    focus_search: bool,
+    registration: connections::Registration,
+}
+
+impl MemoryApp {
+    pub fn new(ctx: &Context, data_dir: &Path) -> Result<Self> {
+        theme::install(ctx);
+        let ctx = ctx.clone();
+        let runtime = Runtime::start(data_dir, move || ctx.request_repaint())?;
+        let mut app = Self {
+            runtime,
+            generations: BTreeMap::new(),
+            snapshot: None,
+            collecting: false,
+            error: None,
+            catalog: Vec::new(),
+            filter: SessionFilter::default(),
+            view: View::Records,
+            list_page: 0,
+            session: None,
+            offset: 0,
+            messages: vec![],
+            target: None,
+            scroll_target: false,
+            text: String::new(),
+            hits: vec![],
+            search_busy: false,
+            hit_index: 0,
+            hit_limit: PAGE,
+            from_search: false,
+            focus_search: false,
+            registration: Default::default(),
+        };
+        app.request(Query::Catalog);
+        Ok(app)
+    }
+    fn request(&mut self, query: Query) {
+        let generation = self.generations.entry(query.kind()).or_default();
+        *generation += 1;
+        if let Err(e) = self.runtime.query(*generation, query) {
+            self.error = Some(e.to_string());
+        }
+    }
+    fn command(&mut self, cmd: Command) {
+        if let Err(e) = self.runtime.command(cmd) {
+            self.error = Some(e.to_string());
+        }
+    }
+    fn refresh_transcript(&mut self) {
+        if let Some(session) = &self.session {
+            self.request(Query::Transcript {
+                session: session.clone(),
+                offset: self.offset,
+                limit: PAGE,
+            });
+        }
+    }
+    fn refresh_search(&mut self) {
+        self.search_busy = true;
+        self.request(Query::Search {
+            text: self.text.clone(),
+            filter: self.filter.clone(),
+            limit: self.hit_limit + 1,
+        });
+    }
+    fn select(&mut self, id: String, target: Option<usize>) {
+        self.session = Some(id);
+        self.offset = target.unwrap_or_default() / PAGE * PAGE;
+        self.target = target;
+        self.scroll_target = target.is_some();
+        self.messages.clear();
+        self.refresh_transcript();
+    }
+    fn sync_selection(&mut self) {
+        let visible: Vec<_> = self.filtered().map(|s| s.id.clone()).collect();
+        if let Some(index) = visible
+            .iter()
+            .position(|s| Some(s) == self.session.as_ref())
+        {
+            self.list_page = index / PAGE;
+        } else if let Some(first) = visible.first() {
+            self.select(first.clone(), None);
+        } else {
+            self.session = None;
+            self.messages.clear();
+            *self.generations.entry(QueryKind::Transcript).or_default() += 1;
+        }
+    }
+    fn filtered(&self) -> impl Iterator<Item = &Session> {
+        self.catalog.iter().filter(|s| {
+            self.filter.provider.is_none_or(|p| s.provider == p)
+                && self
+                    .filter
+                    .project
+                    .as_ref()
+                    .is_none_or(|p| s.project.as_ref() == Some(p))
+        })
+    }
+    fn filters_changed(&mut self) {
+        self.list_page = 0;
+        self.hits.clear();
+        self.hit_index = 0;
+        self.hit_limit = PAGE;
+        self.sync_selection();
+        self.refresh_search();
+    }
+    fn listen(&mut self) {
+        while let Ok(event) = self.runtime.events.try_recv() {
+            match event {
+                Event::Collecting => self.collecting = true,
+                Event::Collected(snapshot) => {
+                    self.collecting = false;
+                    self.snapshot = Some(snapshot);
+                    self.request(Query::Catalog);
+                    self.refresh_transcript();
+                    if !self.text.is_empty() {
+                        self.refresh_search();
+                    }
+                }
+                Event::Error(msg) => {
+                    self.collecting = false;
+                    self.error = Some(msg);
+                }
+                Event::Answer {
+                    generation,
+                    kind,
+                    result,
+                } if self.generations.get(&kind) == Some(&generation) => {
+                    if kind == QueryKind::Search {
+                        self.search_busy = false;
+                    }
+                    match result {
+                        Ok(Answer::Catalog(rows)) => {
+                            self.catalog = rows;
+                            self.sync_selection();
+                        }
+                        Ok(Answer::Search(rows)) => {
+                            if let Some(selected) = self.hits.get(self.hit_index)
+                                && let Some(position) = rows.iter().position(|r| {
+                                    r.session.id == selected.session.id
+                                        && r.sequence == selected.sequence
+                                })
+                            {
+                                self.hit_index = position;
+                            }
+                            self.hits = rows;
+                            self.hit_index = self
+                                .hit_index
+                                .min(self.hits.len().min(self.hit_limit).saturating_sub(1));
+                        }
+                        Ok(Answer::Transcript(rows)) => self.messages = rows,
+                        Err(e) => self.error = Some(e),
+                    }
+                }
+                Event::Answer { .. } => {}
+            }
+        }
+    }
+    fn status(&self) -> (&'static str, egui::Color32) {
+        let Some(s) = &self.snapshot else {
+            return ("보관소 여는 중", MUTED);
+        };
+        if self.collecting {
+            ("수집 중", BLUE)
+        } else if s.sources.iter().any(|s| s.enabled && s.error.is_some())
+            || !s.watch_errors.is_empty()
+        {
+            ("연결 확인 필요", RED)
+        } else if s.sources.is_empty() {
+            ("연결된 폴더 없음", MUTED)
+        } else if s.watching.is_empty() {
+            ("수집 일시정지", MUTED)
+        } else {
+            ("새 기록 대기 중", GREEN)
+        }
+    }
+    fn bar(&mut self, ui: &mut Ui, compact: bool) {
+        let cmd_f = ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::F));
+        if cmd_f {
+            self.view = View::Search;
+            self.focus_search = true;
+        }
+        ui.horizontal_centered(|ui| {
+            ui.strong("My Memory");
+            ui.add_space(8.);
+            let edit = ui.add(
+                TextEdit::singleline(&mut self.text)
+                    .id_salt("search_input")
+                    .hint_text("기록에서 검색     ⌘F")
+                    .desired_width(if compact { 170. } else { 285. })
+                    .margin(egui::vec2(9., 6.)),
+            );
+            if self.focus_search {
+                edit.request_focus();
+                self.focus_search = false;
+            }
+            if edit.clicked() || edit.changed() {
+                self.view = View::Search;
+            }
+            if edit.changed() {
+                self.hit_index = 0;
+                self.hit_limit = PAGE;
+                self.hits.clear();
+                self.refresh_search();
+            }
+            if compact {
+                if ui
+                    .selectable_label(self.view == View::Records, "기록")
+                    .clicked()
+                {
+                    self.view = View::Records;
+                }
+                if ui
+                    .selectable_label(self.view == View::Connections, "연결")
+                    .clicked()
+                {
+                    self.view = View::Connections;
+                }
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let (status, color) = self.status();
+                ui.label(RichText::new(format!("●  {status}")).color(color).size(13.));
+            });
+        });
+    }
+    fn sidebar(&mut self, ui: &mut Ui) {
+        if ui
+            .selectable_label(self.view == View::Records, "기록")
+            .clicked()
+        {
+            self.view = View::Records;
+        }
+        if ui
+            .selectable_label(self.view == View::Connections, "연결")
+            .clicked()
+        {
+            self.view = View::Connections;
+        }
+        ui.add_space(17.);
+        ui.label(small("도구"));
+        for p in [None, Some(Provider::Claude), Some(Provider::Codex)] {
+            if ui
+                .selectable_label(self.filter.provider == p, p.map_or("모든 도구", provider))
+                .clicked()
+            {
+                self.filter.provider = p;
+                if self.view == View::Connections {
+                    self.view = View::Records;
+                }
+                self.filters_changed();
+            }
+        }
+        ui.add_space(17.);
+        ui.label(small("프로젝트 경로"));
+        if ui
+            .selectable_label(self.filter.project.is_none(), "모든 프로젝트")
+            .clicked()
+        {
+            self.filter.project = None;
+            self.filters_changed();
+        }
+        let projects: std::collections::BTreeSet<_> = self
+            .catalog
+            .iter()
+            .filter_map(|s| s.project.as_deref())
+            .collect();
+        let mut project = None;
+        egui::ScrollArea::vertical()
+            .id_salt("sidebar_projects")
+            .max_height((ui.available_height() - 90.).max(60.))
+            .show(ui, |ui| {
+                for p in projects {
+                    if ui
+                        .add(
+                            egui::Button::selectable(self.filter.project.as_deref() == Some(p), p)
+                                .truncate(),
+                        )
+                        .on_hover_text(p)
+                        .clicked()
+                    {
+                        project = Some(p.to_owned());
+                    }
+                }
+            });
+        if let Some(p) = project {
+            self.filter.project = Some(p);
+            self.filters_changed();
+        }
+        ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+            ui.label(small("창을 닫으면 수집이 종료됩니다."));
+            let n = self.snapshot.as_ref().map_or(0, |s| s.sources.len());
+            ui.strong(format!("소스 {n}곳 연결됨"));
+        });
+    }
+}
+
+impl eframe::App for MemoryApp {
+    fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
+        self.listen();
+        let width = ui.available_width();
+        let compact = width < 940.;
+        Panel::top("toolbar")
+            .exact_size(48.)
+            .frame(frame(SIDE, 14, 6))
+            .show(ui, |ui| self.bar(ui, compact));
+        if let Some(msg) = self.error.clone() {
+            Panel::top("error")
+                .resizable(false)
+                .frame(frame(PEACH, 12, 6))
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.colored_label(RED, msg);
+                        if ui.small_button("닫기").clicked() {
+                            self.error = None;
+                        }
+                    });
+                });
+        }
+        if !compact {
+            Panel::left("sidebar")
+                .default_size(166.)
+                .size_range(145.0..=200.)
+                .resizable(true)
+                .frame(frame(SIDE, 12, 16))
+                .show(ui, |ui| self.sidebar(ui));
+        }
+        match self.view {
+            View::Records => self.records(ui, width),
+            View::Search => {
+                CentralPanel::default()
+                    .frame(frame(CANVAS, 20, 18))
+                    .show(ui, |ui| self.search_view(ui))
+                    .inner
+            }
+            View::Connections => {
+                CentralPanel::default()
+                    .frame(frame(PAPER, 22, 20))
+                    .show(ui, |ui| self.connections(ui))
+                    .inner
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

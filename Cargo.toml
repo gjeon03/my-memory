@@ -6,6 +6,9 @@ publish = false
 
 [dependencies]
 anyhow = "1"
+eframe = { version = "0.37", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "glow", "system_fonts"] }
+notify = "7"
+rfd = "0.17"
 rusqlite = { version = "0.41", features = ["bundled"] }
 rustix = { version = "1", features = ["fs"] }
 serde = { version = "1", features = ["derive"] }
