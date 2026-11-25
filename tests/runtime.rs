@@ -181,3 +181,53 @@ fn changed_ancestor_invalidates_watch_even_if_leaf_identity_is_preserved() -> Re
     ensure!(query_count(&runtime, "archived while connected", 1)? == 1);
     Ok(())
 }
+
+#[test]
+fn pause_and_shutdown_yield_a_partially_imported_source() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let data = temp.path().join("db");
+    let root = temp.path().join("input");
+    fs::create_dir(&root)?;
+    const FILES: u32 = 100;
+    let body = "synthetic local record ".repeat(900);
+    for i in 0..FILES {
+        let message = serde_json::json!({"sessionId":format!("stop-{i}"),"type":"user","message":{"role":"user","content":body}});
+        fs::write(root.join(format!("{i}.jsonl")), format!("{message}\n"))?;
+    }
+    let mut db = Archive::open(&data)?;
+    let id = db.add_source(Provider::Claude, &root)?;
+    drop(db);
+    let observer = rusqlite::Connection::open_with_flags(
+        data.join("archive.sqlite3"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )?;
+    let count = || {
+        observer.query_row("SELECT count(*) FROM session", [], |row| {
+            row.get::<_, u32>(0)
+        })
+    };
+    let wait_for_commit = |previous| -> Result<()> {
+        let until = Instant::now() + WAIT;
+        while count()? <= previous {
+            ensure!(
+                Instant::now() < until,
+                "timed out waiting for file transaction"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        Ok(())
+    };
+    let runtime = Runtime::start(&data, || {})?;
+    wait_for_commit(0)?;
+    runtime.command(Command::SetEnabled(id, false))?;
+    let paused = snapshot(&runtime, |s| !s.sources[0].enabled)?;
+    let kept = count()?;
+    ensure!(kept < FILES && paused.reports[&id].interrupted);
+    ensure!(paused.sources[0].last_success.is_none());
+    runtime.command(Command::SetEnabled(id, true))?;
+    wait_for_commit(kept)?;
+    drop(runtime);
+    ensure!(count()? < FILES);
+    let _owner = lock_writer(&data)?;
+    Ok(())
+}

@@ -41,6 +41,7 @@ impl MemoryApp {
                         ui.add(Label::new(s.path.display().to_string()).wrap().selectable(true));
                         ui.label(small(format!("보관 세션 {}개 · 최근 수집 {}", s.session_count, s.last_success.as_deref().unwrap_or("없음"))));
                         if let Some(report) = snap.reports.get(&s.id) {
+                            if report.interrupted { ui.colored_label(ORANGE, "수집 중단 · 완료한 파일까지 반영됨"); }
                             ui.label(small(format!("파일 {}개 확인 · {}개 읽음 · 새 발언 {}개 · 미완성 파일 {}개",report.files_seen,report.files_parsed,report.messages_added,report.pending_files)));
                         }
                         if let Some(err) = &s.error { ui.colored_label(RED,err); }

@@ -3,7 +3,7 @@ use eframe::egui::{
 };
 
 use super::{MemoryApp, PAGE, View, theme::*};
-use my_memory::Session;
+use my_memory::{Session, runtime::QueryKind};
 
 pub(super) fn reference(session: &str, seq: Option<usize>) -> String {
     let mut link = format!("my-memory://session/{session}");
@@ -11,6 +11,12 @@ pub(super) fn reference(session: &str, seq: Option<usize>) -> String {
         link.push_str(&format!("/message/{n}"));
     }
     link
+}
+
+fn conflict_label(session: &Session) -> String {
+    let hash = session.id.rsplit('-').next().unwrap_or(&session.id);
+    let short_id: String = hash.chars().take(8).collect();
+    format!("원본 ID 충돌 · {short_id}")
 }
 
 fn render_body(ui: &mut Ui, body: &str) {
@@ -83,9 +89,18 @@ impl MemoryApp {
             if compact {
                 self.filter_controls(ui);
             }
-            ui.label(small(format!("세션 {}개", self.filtered().count())));
+            if self.catalog_ready && !self.query_errors.contains_key(&QueryKind::Catalog) {
+                ui.label(small(format!("세션 {}개", self.filtered().count())));
+            }
         });
         ui.separator();
+        if self.query_failure(ui, QueryKind::Catalog) {
+            return;
+        }
+        if !self.catalog_ready {
+            ui.label(small("세션 목록 여는 중"));
+            return;
+        }
         let visible: Vec<_> = self.filtered().collect();
         let mut chosen = None;
         let total = visible.len();
@@ -124,6 +139,9 @@ impl MemoryApp {
                                 )
                                 .truncate(),
                             );
+                            if s.conflict {
+                                ui.label(small(conflict_label(s)).color(ORANGE));
+                            }
                             ui.add(
                                 Label::new(small(format!(
                                     "{} · {}",
@@ -212,6 +230,14 @@ impl MemoryApp {
         }
         let Some(s) = self.selected().cloned() else {
             ui.add_space(20.);
+            if self.query_errors.contains_key(&QueryKind::Catalog) {
+                ui.label(title("세션 목록을 확인할 수 없습니다."));
+                return;
+            }
+            if !self.catalog_ready {
+                ui.label(title("세션 목록 여는 중"));
+                return;
+            }
             ui.label(title(if self.snapshot.is_none() {
                 "보관소 여는 중"
             } else {
@@ -230,6 +256,9 @@ impl MemoryApp {
             return;
         };
         ui.add(Label::new(title(&s.title)).wrap());
+        if s.conflict {
+            ui.colored_label(ORANGE, conflict_label(&s));
+        }
         ui.horizontal_wrapped(|ui| {
             ui.label(small(format!(
                 "{} · {} · 발언 {}개",
@@ -242,6 +271,9 @@ impl MemoryApp {
             }
         });
         ui.separator();
+        if self.query_failure(ui, QueryKind::Transcript) {
+            return;
+        }
         if s.message_count > PAGE {
             ui.horizontal(|ui| {
                 if ui

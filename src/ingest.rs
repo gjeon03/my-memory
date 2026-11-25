@@ -57,6 +57,15 @@ struct Checkpoint {
 
 impl Archive {
     pub fn collect(&mut self, source_id: i64, force: bool) -> Result<CollectionReport> {
+        self.collect_interruptible(source_id, force, |_| false)
+    }
+
+    pub fn collect_interruptible(
+        &mut self,
+        source_id: i64,
+        force: bool,
+        mut interrupt: impl FnMut(&CollectionReport) -> bool,
+    ) -> Result<CollectionReport> {
         let source = self
             .sources()?
             .into_iter()
@@ -66,16 +75,28 @@ impl Archive {
         if !source.enabled {
             return Ok(report);
         }
-        let scanned = open_root(&source.path)
-            .and_then(|dir| self.scan_dir(&dir, Path::new(""), &source, force, &mut report));
+        if interrupt(&report) {
+            report.interrupted = true;
+            return Ok(report);
+        }
+        let scanned = open_root(&source.path).and_then(|dir| {
+            self.scan_dir(
+                &dir,
+                Path::new(""),
+                &source,
+                force,
+                &mut report,
+                &mut interrupt,
+            )
+        });
         if let Err(error) = scanned {
             report
                 .errors
                 .push(format!("{}: {error:#}", source.path.display()));
         }
-        if report.errors.is_empty() {
+        if report.errors.is_empty() && !report.interrupted {
             self.db.execute("UPDATE source SET error=NULL,last_success=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?", [source_id])?;
-        } else {
+        } else if !report.errors.is_empty() {
             self.db.execute(
                 "UPDATE source SET error=? WHERE id=?",
                 (report.errors.join("\n"), source_id),
@@ -91,12 +112,17 @@ impl Archive {
         source: &Source,
         force: bool,
         report: &mut CollectionReport,
+        interrupt: &mut impl FnMut(&CollectionReport) -> bool,
     ) -> Result<()> {
         ensure!(
             relative.components().count() < 128,
             "source exceeds 128 directory levels"
         );
         for entry in Dir::read_from(parent)? {
+            if report.interrupted || interrupt(report) {
+                report.interrupted = true;
+                break;
+            }
             let entry = entry?;
             let name = OsStr::from_bytes(entry.file_name().to_bytes());
             if name == "." || name == ".." {
@@ -113,7 +139,7 @@ impl Archive {
                 match kind {
                     FileType::Directory => {
                         let child = fs::openat(parent, name, DIR, Mode::empty())?.into();
-                        self.scan_dir(&child, &path, source, force, report)?;
+                        self.scan_dir(&child, &path, source, force, report, interrupt)?;
                     }
                     FileType::RegularFile if path.extension() == Some(OsStr::new("jsonl")) => {
                         report.files_seen += 1;
@@ -169,7 +195,11 @@ impl Archive {
             .optional()?;
         if let Some(prev) = &prior
             && !force
-            && prev.stamp == current
+            && if prev.pending {
+                prev.stamp.strip_suffix(":partial") == Some(current.as_str())
+            } else {
+                prev.stamp == current
+            }
         {
             report.files_unchanged += 1;
             report.pending_files += usize::from(prev.pending);
@@ -183,11 +213,16 @@ impl Archive {
             "file changed during snapshot"
         );
         let end = bytes.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
-        let pending = end < bytes.len();
         ensure!(
             bytes.len() - end <= adapters::MAX_LINE,
             "incomplete line exceeds 16 MiB"
         );
+        let tail = &bytes[end..];
+        // EOF inside a JSON token or object can be completed by the producer's next append.
+        // Other invalid records go to the adapter for the usual line-numbered error.
+        let pending = !tail.iter().all(u8::is_ascii_whitespace)
+            && serde_json::from_slice::<serde_json::Value>(tail).is_err_and(|e| e.is_eof());
+        let end = if pending { end } else { bytes.len() };
         let complete = &bytes[..end];
         let parsed = adapters::parse(source.provider, complete)?;
         let hash = Sha256::digest(complete);
@@ -213,11 +248,17 @@ impl Archive {
                 params![source.id, key, session],
             )?;
         }
+        // Recheck checkpoints written by versions that deferred every non-LF tail.
+        let checkpoint_stamp = if pending {
+            format!("{current}:partial")
+        } else {
+            current.clone()
+        };
         tx.execute("INSERT INTO checkpoint(source_id,path,stamp,complete_bytes,prefix_hash,generation,pending,session_id)
             VALUES(?1,?2,?3,?4,?5,?6,?7,?8) ON CONFLICT(source_id,path) DO UPDATE SET
             stamp=excluded.stamp,complete_bytes=excluded.complete_bytes,prefix_hash=excluded.prefix_hash,
             generation=excluded.generation,pending=excluded.pending,session_id=excluded.session_id",
-            params![source.id,key,current,end as i64,hash.as_slice(),generation,pending,session])?;
+            params![source.id,key,checkpoint_stamp,end as i64,hash.as_slice(),generation,pending,session])?;
         ensure!(
             current == stamp(&file.metadata()?)
                 && current == stamp(&open_file(parent, name)?.metadata()?),

@@ -92,5 +92,7 @@ pub struct CollectionReport {
     pub files_unchanged: usize,
     pub messages_added: usize,
     pub pending_files: usize,
+    #[serde(default)]
+    pub interrupted: bool,
     pub errors: Vec<String>,
 }

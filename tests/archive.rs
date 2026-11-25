@@ -553,3 +553,103 @@ fn codex_adjacent_runs_choose_eligible_opposite_stream() -> Result<()> {
     assert_eq!(ids, ["A", "B", "C"]);
     Ok(())
 }
+
+#[test]
+fn complete_eof_record_survives_partial_tail_newline_and_original_deletion() -> Result<()> {
+    let mut f = Fixture::new(Provider::Claude)?;
+    let path = f.file();
+    let text = "  원문\n공백을 보존해 줘.  ";
+    let first = serde_json::to_vec(&claude("user", text))?;
+    let second = serde_json::to_vec(&claude("assistant", "다음 응답"))?;
+    fs::write(&path, &first)?;
+    let initial = f.archive.collect(f.id, false)?;
+    assert_eq!((initial.messages_added, initial.pending_files), (1, 0));
+    // A legacy checkpoint could mark an unchanged complete tail as pending.
+    let db = Connection::open(f.data.join("archive.sqlite3"))?;
+    db.execute("UPDATE checkpoint SET pending=1 WHERE source_id=?", [f.id])?;
+    let upgraded = f.archive.collect(f.id, false)?;
+    assert_eq!(
+        (
+            upgraded.files_parsed,
+            upgraded.pending_files,
+            upgraded.messages_added
+        ),
+        (1, 0, 0)
+    );
+    assert_eq!(f.archive.collect(f.id, false)?.files_unchanged, 1);
+    let id = f.archive.sessions(&SessionFilter::default())?[0].id.clone();
+    let original = f.archive.messages(&id, 0, 1)?[0].clone();
+    assert_eq!(original.body, text);
+    let mut out = fs::OpenOptions::new().append(true).open(&path)?;
+    out.write_all(b"\n")?;
+    assert_eq!(f.archive.collect(f.id, false)?.messages_added, 0);
+    out.write_all(&second[..second.len() / 2])?;
+    let partial = f.archive.collect(f.id, false)?;
+    assert_eq!((partial.pending_files, partial.messages_added), (1, 0));
+    out.write_all(&second[second.len() / 2..])?;
+    assert_eq!(f.archive.collect(f.id, false)?.messages_added, 1);
+    out.write_all(b"\n{invalid}")?;
+    assert!(!f.archive.collect(f.id, false)?.errors.is_empty());
+    drop(out);
+    fs::remove_file(&path)?;
+    f.archive.collect(f.id, false)?;
+    let rows = f.archive.messages(&id, 0, 3)?;
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0], original);
+    assert_eq!(rows[1].body, "다음 응답");
+    Ok(())
+}
+
+#[test]
+fn readonly_queries_require_existing_database_and_preserve_writer_ownership() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let missing = temp.path().join("missing");
+    for args in [&["sessions"][..], &["search", "test"][..]] {
+        let status = std::process::Command::new(env!("CARGO_BIN_EXE_my-memory-cli"))
+            .arg("--data-dir")
+            .arg(&missing)
+            .args(args)
+            .output()?;
+        assert!(!status.status.success());
+        assert!(!missing.exists());
+    }
+    let mut f = Fixture::new(Provider::Claude)?;
+    let _owner = lock_writer(&f.data)?;
+    write(&f.file(), &[claude("user", "reader sees this")])?;
+    f.archive.collect(f.id, false)?;
+    let mut readonly = Archive::open_read_only(&f.data)?;
+    assert_eq!(
+        readonly.search("sees", &SessionFilter::default(), 2)?.len(),
+        1
+    );
+    assert!(readonly.set_source_enabled(f.id, false).is_err());
+    assert!(lock_writer(&f.data).is_err());
+    Ok(())
+}
+
+#[test]
+fn interrupted_scan_keeps_only_completed_files_and_last_success() -> Result<()> {
+    let mut f = Fixture::new(Provider::Claude)?;
+    for folder in ["one", "two", "three"] {
+        let nested = f.root.join(folder);
+        fs::create_dir(&nested)?;
+        let row =
+            json!({"type":"user","sessionId":folder,"message":{"role":"user","content":folder}});
+        write(&nested.join("nested.jsonl"), &[row])?;
+    }
+    let report = f
+        .archive
+        .collect_interruptible(f.id, false, |r| r.files_parsed == 1)?;
+    assert!(report.interrupted && report.errors.is_empty());
+    assert_eq!((report.files_seen, report.messages_added), (1, 1));
+    assert!(f.archive.sources()?[0].last_success.is_none());
+    assert_eq!(f.archive.sessions(&SessionFilter::default())?.len(), 1);
+    let completed = f.archive.collect(f.id, false)?;
+    assert!(!completed.interrupted);
+    assert_eq!(
+        (completed.files_unchanged, completed.messages_added),
+        (1, 2)
+    );
+    assert!(f.archive.sources()?[0].last_success.is_some());
+    Ok(())
+}

@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -147,11 +147,22 @@ impl Events {
     }
 }
 
+#[derive(Default)]
+struct CollectionControl {
+    stopped: AtomicBool,
+    pending_pauses: AtomicUsize,
+}
+impl CollectionControl {
+    fn interrupted(&self) -> bool {
+        self.stopped.load(Ordering::Acquire) || self.pending_pauses.load(Ordering::Acquire) != 0
+    }
+}
+
 pub struct Runtime {
     commands: mpsc::Sender<Wake>,
     queries: mpsc::Sender<Option<(u64, Query)>>,
     pub events: mpsc::Receiver<Event>,
-    stopped: Arc<AtomicBool>,
+    control: Arc<CollectionControl>,
     threads: Vec<JoinHandle<()>>,
 }
 
@@ -159,20 +170,20 @@ impl Runtime {
     pub fn start(data_dir: &Path, repaint: impl Fn() + Send + Sync + 'static) -> Result<Self> {
         let owner = lock_writer(data_dir)?;
         let writer = Archive::open(data_dir)?;
-        let reader = Archive::open(data_dir)?;
+        let reader = Archive::open_read_only(data_dir)?;
         let (tx, events) = mpsc::channel();
         let notify = Events {
             tx,
             repaint: Arc::new(repaint),
         };
-        let stopped = Arc::new(AtomicBool::default());
+        let control = Arc::new(CollectionControl::default());
         let (commands, cmd_rx) = mpsc::channel();
         let (queries, query_rx) = mpsc::channel();
         let mut runner = Self {
             commands: commands.clone(),
             queries,
             events,
-            stopped: stopped.clone(),
+            control: control.clone(),
             threads: Vec::new(),
         };
         let writer_events = notify.clone();
@@ -183,7 +194,7 @@ impl Runtime {
                 .spawn(move || {
                     let _owner = owner;
                     let mut collector =
-                        Collector::new(writer, commands, writer_events, stopped, data_dir);
+                        Collector::new(writer, commands, writer_events, control, data_dir);
                     collector.run(cmd_rx);
                 })?,
         );
@@ -196,6 +207,9 @@ impl Runtime {
     }
 
     pub fn command(&self, command: Command) -> Result<()> {
+        if matches!(command, Command::SetEnabled(_, false)) {
+            self.control.pending_pauses.fetch_add(1, Ordering::AcqRel);
+        }
         self.commands
             .send(Wake::Command(command))
             .map_err(|_| anyhow::anyhow!("collector stopped"))
@@ -210,7 +224,7 @@ impl Runtime {
 
 impl Drop for Runtime {
     fn drop(&mut self) {
-        self.stopped.store(true, Ordering::Release);
+        self.control.stopped.store(true, Ordering::Release);
         let _ = self.commands.send(Wake::Stop);
         let _ = self.queries.send(None);
         for thread in self.threads.drain(..) {
@@ -291,7 +305,7 @@ struct Collector {
     watched: HashMap<PathBuf, (u64, u64)>,
     queued: Arc<AtomicBool>,
     events: Events,
-    stopped: Arc<AtomicBool>,
+    control: Arc<CollectionControl>,
     reports: HashMap<i64, CollectionReport>,
 }
 
@@ -300,7 +314,7 @@ impl Collector {
         archive: Archive,
         wake: mpsc::Sender<Wake>,
         events: Events,
-        stopped: Arc<AtomicBool>,
+        control: Arc<CollectionControl>,
         data_dir: PathBuf,
     ) -> Self {
         Self {
@@ -311,7 +325,7 @@ impl Collector {
             watched: HashMap::new(),
             queued: Arc::new(AtomicBool::default()),
             events,
-            stopped,
+            control,
             reports: HashMap::new(),
         }
     }
@@ -409,7 +423,7 @@ impl Collector {
         self.scan(false);
         let mut fallback = Instant::now() + FALLBACK;
         let mut burst: Option<(Instant, Instant)> = None;
-        while !self.stopped.load(Ordering::Acquire) {
+        while !self.control.stopped.load(Ordering::Acquire) {
             let deadline = burst.map_or(fallback, |(first, last)| {
                 fallback.min(last + DEBOUNCE).min(first + MAX_BURST)
             });
@@ -438,7 +452,11 @@ impl Collector {
                             self.archive.add_source(provider, &path).map(|_| ())
                         }
                         Command::SetEnabled(id, enabled) => {
-                            self.archive.set_source_enabled(id, enabled)
+                            let result = self.archive.set_source_enabled(id, enabled);
+                            if !enabled {
+                                self.control.pending_pauses.fetch_sub(1, Ordering::AcqRel);
+                            }
+                            result
                         }
                         Command::Rescan => Ok(()),
                     };
@@ -473,10 +491,13 @@ impl Collector {
         let watch_errors = self.update_watches(&active);
         let mut failures = HashMap::new();
         for source in sources.iter().filter(|s| s.enabled) {
-            if self.stopped.load(Ordering::Acquire) {
+            if self.control.interrupted() {
                 break;
             }
-            match self.archive.collect(source.id, force) {
+            match self
+                .archive
+                .collect_interruptible(source.id, force, |_| self.control.interrupted())
+            {
                 Ok(report) => {
                     self.reports.insert(source.id, report);
                 }

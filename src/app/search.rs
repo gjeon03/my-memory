@@ -1,6 +1,9 @@
 use super::{MemoryApp, PAGE, View, theme::*};
 use eframe::egui::{self, Align, ComboBox, Key, Label, ScrollArea, Sense, Ui};
-use my_memory::Provider;
+use my_memory::{
+    Provider,
+    runtime::{Query, QueryKind},
+};
 
 impl MemoryApp {
     pub(super) fn filter_controls(&mut self, ui: &mut Ui) {
@@ -44,7 +47,17 @@ impl MemoryApp {
         let Some(hit) = self.hits.get(index) else {
             return;
         };
-        let (id, sequence) = (hit.session.id.clone(), hit.sequence);
+        let (session, sequence) = (hit.session.clone(), hit.sequence);
+        let id = session.id.clone();
+        if let Some(old) = self.catalog.iter_mut().find(|s| s.id == id) {
+            if old.message_count <= session.message_count {
+                *old = session;
+            }
+        } else {
+            self.catalog.push(session);
+        }
+        // Replace any catalog request issued before this committed search hit was visible.
+        self.request(Query::Catalog);
         self.hit_index = index;
         self.from_search = true;
         self.view = View::Records;
@@ -118,6 +131,9 @@ impl MemoryApp {
                     }
                     if self.search_busy {
                         ui.label(small("원문 검색 중"));
+                        return;
+                    }
+                    if self.query_failure(ui, QueryKind::Search) {
                         return;
                     }
                     let shown = self.hits.len().min(self.hit_limit);

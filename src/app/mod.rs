@@ -23,6 +23,8 @@ enum View {
 pub struct MemoryApp {
     runtime: Runtime,
     generations: BTreeMap<QueryKind, u64>,
+    query_errors: BTreeMap<QueryKind, (u64, String)>,
+    catalog_ready: bool,
     snapshot: Option<Snapshot>,
     collecting: bool,
     error: Option<String>,
@@ -53,6 +55,8 @@ impl MemoryApp {
         let mut app = Self {
             runtime,
             generations: BTreeMap::new(),
+            query_errors: BTreeMap::new(),
+            catalog_ready: false,
             snapshot: None,
             collecting: false,
             error: None,
@@ -78,12 +82,45 @@ impl MemoryApp {
         Ok(app)
     }
     fn request(&mut self, query: Query) {
-        let generation = self.generations.entry(query.kind()).or_default();
+        let kind = query.kind();
+        let generation = self.generations.entry(kind).or_default();
         *generation += 1;
         if let Err(e) = self.runtime.query(*generation, query) {
-            self.error = Some(e.to_string());
+            self.query_errors.insert(kind, (*generation, e.to_string()));
+            if kind == QueryKind::Search {
+                self.search_busy = false;
+            }
         }
     }
+    fn retry_query(&mut self, kind: QueryKind) {
+        match kind {
+            QueryKind::Catalog => self.request(Query::Catalog),
+            QueryKind::Search => self.refresh_search(),
+            QueryKind::Transcript => self.refresh_transcript(),
+        }
+    }
+
+    fn query_failure(&mut self, ui: &mut Ui, kind: QueryKind) -> bool {
+        let Some((generation, message)) = self.query_errors.get(&kind) else {
+            return false;
+        };
+        if self.generations.get(&kind) != Some(generation) {
+            ui.label(small("다시 조회하는 중"));
+            return true;
+        }
+        let title = match kind {
+            QueryKind::Catalog => "세션 목록을 읽지 못했습니다.",
+            QueryKind::Search => "원문 검색에 실패했습니다.",
+            QueryKind::Transcript => "이 페이지의 원문을 읽지 못했습니다.",
+        };
+        ui.colored_label(RED, title);
+        ui.label(small(message));
+        if ui.button("다시 시도").clicked() {
+            self.retry_query(kind);
+        }
+        true
+    }
+
     fn command(&mut self, cmd: Command) {
         if let Err(e) = self.runtime.command(cmd) {
             self.error = Some(e.to_string());
@@ -178,8 +215,12 @@ impl MemoryApp {
                     if kind == QueryKind::Search {
                         self.search_busy = false;
                     }
+                    if result.is_ok() {
+                        self.query_errors.remove(&kind);
+                    }
                     match result {
                         Ok(Answer::Catalog(rows)) => {
+                            self.catalog_ready = true;
                             self.catalog = rows;
                             self.sync_selection(false);
                         }
@@ -198,7 +239,9 @@ impl MemoryApp {
                                 .min(self.hits.len().min(self.hit_limit).saturating_sub(1));
                         }
                         Ok(Answer::Transcript(rows)) => self.messages = rows,
-                        Err(e) => self.error = Some(e),
+                        Err(e) => {
+                            self.query_errors.insert(kind, (generation, e));
+                        }
                     }
                 }
                 Event::Answer { .. } => {}

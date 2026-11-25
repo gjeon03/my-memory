@@ -131,3 +131,130 @@ fn catalog_refresh_preserves_browsing_and_narrow_search_shows_both_results() -> 
     }
     Ok(())
 }
+
+fn rendered_labels(ctx: &Context, app: &mut MemoryApp) -> Vec<String> {
+    let input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(920., 640.),
+        )),
+        ..Default::default()
+    };
+    let mut output = ctx.run_ui(input, |ui| {
+        if app.view == View::Search {
+            CentralPanel::default().show(ui, |ui| app.search_view(ui));
+        } else {
+            app.records(ui, 920.);
+        }
+    });
+    output.textures_delta.clear();
+    output
+        .shapes
+        .iter()
+        .filter_map(|shape| {
+            if let egui::Shape::Text(text) = &shape.shape {
+                Some(text.galley.text().to_string())
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+#[test]
+fn authoritative_hit_catalog_failures_retries_and_narrow_conflicts() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let data = temp.path().join("archive");
+    let root = temp.path().join("input");
+    fs::create_dir(&root)?;
+    for (file, answer) in [("first", "first branch"), ("second", "retained marker")] {
+        let line = |role: &str, text: &str| serde_json::json!({"type":role,"sessionId":"shared-id","message":{"role":role,"content":text}});
+        fs::write(
+            root.join(format!("{file}.jsonl")),
+            format!(
+                "{}\n{}\n",
+                line("user", "common title"),
+                line("assistant", answer)
+            ),
+        )?;
+    }
+    let mut archive = Archive::open(&data)?;
+    let id = archive.add_source(Provider::Claude, &root)?;
+    archive.collect(id, true)?;
+    archive.set_source_enabled(id, false)?;
+    drop(archive);
+    let db = rusqlite::Connection::open(data.join("archive.sqlite3"))?;
+    db.execute_batch("ALTER TABLE session RENAME COLUMN title TO unavailable_title")?;
+    let ctx = Context::default();
+    let mut app = MemoryApp::new(&ctx, &data)?;
+    wait_for(&mut app, |a| {
+        a.query_errors.contains_key(&QueryKind::Catalog) && a.snapshot.is_some()
+    })?;
+    app.error = None;
+    let labels = rendered_labels(&ctx, &mut app);
+    ensure!(labels.iter().any(|l| l == "세션 목록을 읽지 못했습니다."));
+    ensure!(!labels.iter().any(|l| l == "보관된 대화가 없습니다"));
+    db.execute_batch("ALTER TABLE session RENAME COLUMN unavailable_title TO title")?;
+    app.retry_query(QueryKind::Catalog);
+    wait_for(&mut app, |a| a.catalog.len() == 2 && !a.messages.is_empty())?;
+    ensure!(!app.query_errors.contains_key(&QueryKind::Catalog));
+    ensure!(
+        rendered_labels(&ctx, &mut app)
+            .iter()
+            .any(|l| l.contains("원본 ID 충돌"))
+    );
+
+    app.view = View::Search;
+    app.text = "marker".into();
+    app.refresh_search();
+    wait_for(&mut app, |a| !a.search_busy && a.hits.len() == 1)?;
+    let target = app.hits[0].session.id.clone();
+    for empty in [false, true] {
+        app.catalog.retain(|s| !empty && s.id != target);
+        app.open_hit(0);
+        ensure!(app.session.as_ref() == Some(&target) && app.target == Some(1));
+        wait_for(&mut app, |a| a.catalog.len() == 2 && a.messages.len() == 2)?;
+        ensure!(app.session.as_ref() == Some(&target) && app.messages[1].body == "retained marker");
+    }
+
+    app.view = View::Search;
+    db.execute_batch("ALTER TABLE message_fts RENAME TO unavailable_fts")?;
+    app.refresh_search();
+    wait_for(&mut app, |a| {
+        a.query_errors.contains_key(&QueryKind::Search)
+    })?;
+    app.error = None;
+    let labels = rendered_labels(&ctx, &mut app);
+    ensure!(labels.iter().any(|l| l == "원문 검색에 실패했습니다."));
+    ensure!(
+        !labels
+            .iter()
+            .any(|l| l == "retained marker" || l == "일치하는 발언이 없습니다.")
+    );
+    db.execute_batch("ALTER TABLE unavailable_fts RENAME TO message_fts")?;
+    app.retry_query(QueryKind::Search);
+    wait_for(&mut app, |a| {
+        !a.search_busy && !a.query_errors.contains_key(&QueryKind::Search)
+    })?;
+
+    app.open_hit(0);
+    db.execute_batch("ALTER TABLE message RENAME COLUMN model TO unavailable_model")?;
+    app.refresh_transcript();
+    wait_for(&mut app, |a| {
+        a.query_errors.contains_key(&QueryKind::Transcript)
+    })?;
+    app.error = None;
+    let labels = rendered_labels(&ctx, &mut app);
+    ensure!(
+        labels
+            .iter()
+            .any(|l| l == "이 페이지의 원문을 읽지 못했습니다.")
+    );
+    db.execute_batch("ALTER TABLE message RENAME COLUMN unavailable_model TO model")?;
+    app.retry_query(QueryKind::Transcript);
+    wait_for(&mut app, |a| {
+        !a.query_errors.contains_key(&QueryKind::Transcript) && a.messages.len() == 2
+    })?;
+    ensure!(app.messages[1].body == "retained marker");
+    Ok(())
+}

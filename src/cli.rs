@@ -158,7 +158,7 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> Result<()> {
             println!(
                 "{}",
                 serde_json::to_string_pretty(
-                    &Archive::open(&data)?.sessions(&SessionFilter::default())?
+                    &Archive::open_read_only(&data)?.sessions(&SessionFilter::default())?
                 )?
             );
             Ok(())
@@ -167,7 +167,7 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> Result<()> {
             let query = text.to_str().context("search text must be UTF-8")?;
             println!(
                 "{}",
-                serde_json::to_string_pretty(&Archive::open(&data)?.search(
+                serde_json::to_string_pretty(&Archive::open_read_only(&data)?.search(
                     query,
                     &SessionFilter::default(),
                     100

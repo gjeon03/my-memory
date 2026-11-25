@@ -38,6 +38,19 @@ pub fn lock_writer(data_dir: &Path) -> Result<File> {
 }
 
 impl Archive {
+    pub fn open_read_only(data_dir: &Path) -> Result<Self> {
+        ensure!(
+            !data_dir.as_os_str().is_empty(),
+            "explicit data directory required"
+        );
+        let path = data_dir.join("archive.sqlite3");
+        let db = Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .with_context(|| format!("cannot read archive {}", path.display()))?;
+        db.busy_timeout(Duration::from_secs(5))?;
+        let version: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        ensure!(version == 1, "unsupported archive schema version {version}");
+        Ok(Self { db })
+    }
     pub fn open(data_dir: &Path) -> Result<Self> {
         create_data_dir(data_dir)?;
         let path = data_dir.join("archive.sqlite3");
