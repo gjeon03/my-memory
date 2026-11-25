@@ -2,13 +2,33 @@
 
 평소 쓰는 AI CLI의 대화를 내 컴퓨터에 모아 두고, 필요할 때 정리하고 다시 찾는 가벼운 macOS 앱.
 
-**현재 상태: 2026-11-26 사용자 디자인 확정과 개발 지시에 따라 보관·검색의 첫 실행 버전을 개발 중이다.**
+**2026-11-26 · 보관·검색 1단계 로컬 앱을 실행할 수 있다.** Claude Code와 Codex의 JSONL 대화를 명시적으로 연결하고, 원본이 이동하거나 사라진 뒤에도 보관본을 읽고 검색할 수 있다. [실행 검증](docs/research/archive-validation.md)
 
-진행 순서는 기획 → 디자인 → 개발이다. 사용자가 따뜻한 회색·주황색 스타일을 확정한 뒤 개발을 지시했다. [현재 구현 계획](docs/superpowers/plans/2026-11-26-archive-vertical-slice.md)은 Claude Code·Codex 기록의 독립 보관과 네이티브 앱 검색을 먼저 완성한다. AI 정리·주제·MCP·추가 제공자는 후속 단계다.
+진행 순서는 기획 → 디자인 → 개발이다. 사용자가 따뜻한 회색·주황색 스타일을 확정한 뒤 개발을 지시했다. 이번 구현 범위는 Claude Code·Codex 기록의 독립 보관과 네이티브 앱 검색이다. [구현 계획](docs/superpowers/plans/2026-11-26-archive-vertical-slice.md)
 
 2026-11-25 대화에서 합의한 방향을 정리했다. 사용자가 정한 프로젝트 이름은 My Memory이며 기존 Runwick 및 Pinloom과 독립된 저장소다. 기존 앱의 코드, 설정, 데이터는 변경하지 않는다.
 
-## 만들려는 경험
+## 앱 실행
+
+macOS에서 Rust/Cargo와 Xcode Command Line Tools를 준비한 뒤 저장소 루트에서 실행한다. 번들은 `dist/My Memory.app`에 생성되며 Finder에서도 열 수 있다.
+
+```sh
+./scripts/bundle-macos.sh
+open "dist/My Memory.app"
+```
+
+처음 열면 소스 목록은 비어 있다. **연결 → 기록 폴더 추가**에서 제공자와 폴더를 지정한 뒤 **확인하고 연결**을 눌러 수집을 시작한다. Claude Code는 `projects` 트리의 사용자·AI 메시지 JSONL을, Codex는 `sessions` 트리의 `session_meta`·대화 메시지 JSONL을 지원한다. 두 형식은 합성 기록으로 검증했다. [합성 기록 계약](docs/research/fixture-contract.md)
+
+보관 DB의 기본 위치는 `~/Library/Application Support/My Memory`다. 기록은 등록한 폴더에서만 읽는다. 앱에서 수집 상태·오류를 확인하고 소스별로 일시정지·재개할 수 있다. 창을 닫으면 앱과 수집이 함께 종료된다.
+
+개인 기록 없이 살펴보려면 합성 데모를 사용한다. 첫 명령은 새로 만들 때 한 번 실행하고 이후에는 두 번째 명령으로 다시 연다. 이 작업 공간의 `.local/demo`에는 이미 합성 세션 세 개가 준비되어 있다.
+
+```sh
+cargo run --locked --bin my-memory-cli -- --data-dir .local/demo demo
+cargo run --locked --bin my-memory -- --data-dir .local/demo
+```
+
+## 제품의 전체 흐름
 
 1. 앱을 설치하고 사용할 AI CLI 연결을 선택한다.
 2. 평소 쓰는 AI에게 “내 대화 기록 저장 위치를 찾아 연결해 줘”라고 요청한다.
@@ -24,7 +44,10 @@
 
 | 문서 | 내용 |
 | --- | --- |
-| [기획 인계서](docs/planning-handoff.md) | 최종 기획 요약, 기능별 필요 정보·행동, 후속 검증과 작업 정지 지점 |
+| [로컬 개발](docs/development.md) | 빌드·실행 방법, 현재 구현 범위와 제약 |
+| [실행 검증](docs/research/archive-validation.md) | 테스트·검색 성능·네이티브 화면의 실행 근거 |
+| [기반 결정](docs/research/foundation-decision.md) | 고정 Wake 소스의 격리 검증과 독립 저장소 선택 이유 |
+| [기획 인계서](docs/planning-handoff.md) | 기획 당시 확정 사항, 기능별 필요 정보·행동, 후속 검증 |
 | [제품 기획](docs/superpowers/specs/2026-11-25-local-conversation-memory-design.md) | 요구사항, 사용자 흐름, MVP, 수용 기준 |
 | [사용자 흐름](docs/user-flows.md) | 연결·수집·정리·검색·AI 조회의 행동과 상태, 확정된 주제별 보기 |
 | [구조 제안](docs/architecture.md) | 수집·보관·검색·MCP·정리의 책임과 실패 처리 |
@@ -36,18 +59,18 @@
 ## 개발 원칙
 
 - Rust 기반의 가벼운 macOS 앱을 지향하며 Electron을 사용하지 않는다.
-- 오픈소스 활용을 우선한다. Wake를 앱 기반으로 사용할 수 있는지 먼저 검증한다.
+- 오픈소스 활용을 우선한다. Wake를 먼저 검증했고, 원문 독립 보관을 위해 Rust·SQLite 저장소와 제공자별 어댑터를 구현했다.
 - 새로 작성할 범위는 독립 보관, AI와 함께하는 설정, 선택 실행 정리 등 실제 차이에 집중한다.
 - Claude Code, Codex, Google Antigravity CLI(`agy`), Grok Build CLI가 지원 목표다. 도구·버전별 검증 없이 지원 완료로 표시하지 않는다.
 - 원본 제공자 파일은 읽기만 하고 수집한 내용은 앱 저장소에 독립적으로 보관한다.
 - 기본 상태에서 상시 요약·임베딩·모델 라우팅을 실행하지 않는다.
-- 중단·실패·미수집 상태를 보여 주며 창을 닫는 것과 수집 종료를 구분한다.
+- 중단·실패·미수집 상태를 표시한다. 창을 닫아도 계속 수집하는 메뉴 막대 동작은 후속 단계다.
 - 실제 대화, DB, 인증 정보, 모델 파일을 Git에 넣지 않는다.
 
 ## 이전 기획 인계와 개발 재개
 
 제품 범위·사용 흐름·예외 상태·수용 기준을 [기획 인계서](docs/planning-handoff.md)에 정리한 뒤 중단했다. 이후 사용자의 스타일 확정과 개발 지시(D15·D16)로 재개했다. [기반 결정](docs/research/foundation-decision.md)에는 실제 Wake 격리 검증 결과와 독립 보관소를 선택한 이유를 기록했다.
 
-[기반 검토 계획](docs/superpowers/plans/2026-11-25-foundation-validation.md)에 있는 fixture 코드 작성·빌드·실행 측정·제품 구현은 디자인 확정 후 개발 단계에서 진행한다. 문서 검토 통과나 기술 후보 선정만으로 다음 단계에 진입하지 않는다.
+[기반 검토 계획](docs/superpowers/plans/2026-11-25-foundation-validation.md)은 디자인 확정 이후에 실행할 검증을 기록한 문서다. 실행한 검증과 미확인 항목은 결과 문서에 남겨 두었다. [Wake 격리 실행 검증](docs/research/wake-validation.md)
 
-지금은 실행 코드와 의존성을 만들지 않았으므로 `cargo run`이나 `pnpm dev`로 실행할 앱은 없다. GitHub 저장소 생성·공개·배포도 하지 않았다.
+AI 정리·주제, MCP, 전역 단축키, 메뉴 막대 상주, Antigravity CLI·Grok Build 지원 및 공개 배포는 후속 단계다. [로드맵](docs/roadmap.md)

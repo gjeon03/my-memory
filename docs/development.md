@@ -1,0 +1,92 @@
+# 로컬 개발과 검증
+
+2026-11-26. 첫 개발 범위는 Claude Code·Codex 대화의 독립 보관과 네이티브 앱 검색이다. [검증 기록](research/archive-validation.md)
+
+## 프로젝트 경계
+
+- 이번 작업의 저장소 경로는 `~/Documents_LOCAL/my-memory`다.
+- 실행은 등록한 기록 폴더만 읽는다. 기본 홈 전체를 스캔하지 않는다.
+- 수집은 읽기 전용이며 앱 DB는 원본과 별도다. 연결을 멈추거나 원본이 사라져도 이미 보관한 대화는 남는다.
+- 테스트·시연은 `.local/` 또는 임시 디렉터리에서 생성한 합성 데이터만 사용한다.
+- `target/`, `dist/`, `.local/`, DB, JSONL, 로그와 조사 checkout은 Git에 포함하지 않는다.
+
+## 실행 명령
+
+macOS에서 Rust/Cargo와 Xcode Command Line Tools로 빌드한다. 아래 명령은 저장소 루트에서 실행한다.
+
+```sh
+./scripts/bundle-macos.sh
+open "dist/My Memory.app"
+```
+
+스크립트는 현재 호스트의 `aarch64-apple-darwin` 또는 `x86_64-apple-darwin` 타깃을 명시해 `Cargo.lock` 기준의 `release` 바이너리를 빌드한다. 앱 번들 ID는 `local.mymemory.app`이며 버전은 Cargo 패키지에서 가져온다. 로컬 번들은 현재 시스템에서 직접 연다. 공개 배포용 서명·공증·설치·자동 업데이트는 5단계에서 다룬다. 앱을 종료한 상태에서 번들을 갱신한다.
+
+별도 보관소를 지정해 번들을 직접 실행할 수도 있다. 인자를 주지 않으면 `~/Library/Application Support/My Memory`를 사용한다.
+
+```sh
+"dist/My Memory.app/Contents/MacOS/my-memory" --data-dir .local/demo
+```
+
+개발 바이너리는 다음과 같이 실행한다.
+
+```sh
+cargo run --locked --bin my-memory -- --data-dir .local/demo
+```
+
+이 작업 공간의 `.local/demo`에는 합성 세션 3개가 준비되어 있다. 새 checkout에서 시연 데이터를 만들 때에만 아래 명령을 먼저 실행한다. 목적지가 비어 있지 않으면 덮어쓰지 않고 중단한다.
+
+```sh
+cargo run --locked --bin my-memory-cli -- --data-dir .local/demo demo
+```
+
+명시적으로 지정한 테스트 경로를 CLI에서 연결하고 수집할 수도 있다. 앱이 같은 보관소에서 실행 중이면 CLI의 쓰기 명령은 중복 수집을 방지하기 위해 거부된다.
+
+```sh
+cargo run --locked --bin my-memory-cli -- --data-dir .local/manual add-source --provider claude /absolute/path/to/test-records
+cargo run --locked --bin my-memory-cli -- --data-dir .local/manual collect
+cargo run --locked --bin my-memory-cli -- --data-dir .local/manual search 인증
+```
+
+CLI 명령은 `demo`, `add-source --provider claude|codex PATH`, `collect`, `sessions`, `search TEXT`를 제공하며 모든 명령에 `--data-dir PATH`가 필요하다. 여러 단어를 단일 검색 인자로 전달하려면 `search "SQLite 마이그레이션"`처럼 인용한다. CLI 실행 파일은 앱 번들과 별도로 빌드된다.
+
+- **Claude Code**는 등록한 `projects` 트리 또는 더 구체적인 하위 폴더에서 `sessionId`와 `message.content`를 포함한 사용자·AI JSONL 행을 읽는다.
+- **Codex**는 등록한 `sessions` 트리 또는 하위 폴더에서 `session_meta`와 `response_item`·`event_msg` 대화 행을 읽는다. `id`·`timestamp` 헤더로 시작하는 일부 이전 JSONL도 처리한다.
+- 가리키는 실제 폴더를 **연결 → 기록 폴더 추가**에서 지정하고 확인한다. 앱은 등록하지 않은 기본 경로를 찾거나 자동으로 추가하지 않는다. [합성 기록 계약](research/fixture-contract.md)
+
+## 개발 검증
+
+```sh
+cargo fmt --check
+cargo check --all-targets --locked
+cargo clippy --all-targets --locked -- -D warnings
+cargo test --locked
+cargo build --release --locked --bins
+sh -n scripts/bundle-macos.sh
+git diff --check
+```
+
+실제 대화를 테스트 fixture로 복사하지 않는다. 변형·삭제 시험은 테스트가 만든 임시 파일만 대상으로 한다. 보관 대상은 디스크에 기록된 사용자·AI 텍스트다. 알려진 이미지·도구·내부 상태 블록은 건너뛰고, 해석할 수 없는 레코드나 손상된 완전한 줄은 수집 오류로 표시한다. 아직 완성되지 않은 마지막 줄은 다음 수집까지 보류한다.
+
+## 개발 단계 구분
+
+첫 보관·검색 버전은 AI 모델 호출 없이 작동한다. 창을 닫거나 `⌘Q`를 누르면 앱과 수집 스레드가 함께 종료된다. 세션 요약·주제 연결·MCP 부트스트랩·전역 단축키·메뉴 막대 상주·추가 CLI·업데이트 배포는 후속 단계다.
+
+시안의 빈 자리에는 실제 상태를 표시한다. 데모 데이터는 명시적인 데모 명령으로만 생성하며 일반 실행에서 자동으로 샘플을 채우지 않는다.
+
+## 오픈소스 의존성
+
+버전과 라이선스는 Apple Silicon 빌드의 `Cargo.lock` 및 로컬 패키지 선언에서 확인했다. 전체 잠금 버전은 [Cargo.lock](../Cargo.lock)에서 확인할 수 있다.
+
+| 의존성 | 사용 범위 | 라이선스 |
+| --- | --- | --- |
+| `eframe`·`egui`·`egui_glow` 0.37.0 | 네이티브 UI와 OpenGL 렌더링 | MIT OR Apache-2.0 |
+| `winit` 0.30.13, `accesskit` 0.25.2 | 네이티브 창 이벤트와 접근성 | Apache-2.0, MIT OR Apache-2.0 |
+| `epaint_default_fonts` 0.37.0 | egui 기본 글꼴 및 아이콘 | (MIT OR Apache-2.0) AND OFL-1.1 AND Ubuntu-font-1.0 |
+| `notify` 7.0.0, `rfd` 0.17.2 | 파일 변경 알림과 네이티브 대화상자 | CC0-1.0, MIT |
+| `rusqlite` 0.41.1, `libsqlite3-sys` 0.39.1 | SQLite 바인딩 및 빌드 | MIT |
+| SQLite 3.54.1 | `libsqlite3-sys`에 포함된 원문 DB·검색 엔진 | Public Domain |
+| `rustix` 1.1.6 | 읽기 전용 경로 순회와 파일 잠금 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT |
+| `anyhow` 1.0.105, `serde` 1.0.229, `serde_json` 1.0.154, `sha2` 0.10.9 | 오류, 레코드 직렬화, 해시 | MIT OR Apache-2.0 |
+| `tempfile` 3.27.0 | 테스트용 임시 저장소 | MIT OR Apache-2.0 |
+
+기본 글꼴 패키지는 Hack, Ubuntu, Noto Emoji 및 아이콘의 글꼴별 고지를 패키지 `fonts/`에 함께 제공한다. 한글 표시에는 macOS 시스템 글꼴도 사용한다. 공개 배포용 전체 전이 의존성 및 글꼴 고지 검토는 5단계에 남아 있다. Wake는 연구 대상으로 고정 리비전을 검증했다. [Wake 라이선스 근거와 리비전](research/upstream-lock.json)
