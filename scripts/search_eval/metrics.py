@@ -73,14 +73,17 @@ def summarize_judgments(rows, queries, documents, supported=True):
     kind_rows = [r for r in observed if queries[r["id"]].get("expected_kind")]
     kind_correct = sum(r["judgment"]["kind"] == queries[r["id"]]["expected_kind"] for r in kind_rows)
     kind_total = sum(bool(queries[r["id"]].get("expected_kind")) for r in rows)
-    pairs = [
-        (
-            c["kind"],
-            documents[c["id"]]["kind"] if queries[r["id"]]["relevant"].get(c["id"], 0) else "irrelevant",
-        )
-        for r in observed
-        for c in r["judgment"]["candidates"]
-    ]
+    candidate_total = candidate_labeled = candidate_observed = candidate_correct = 0
+    for row in rows:
+        labels = queries[row["id"]].get("candidate_kinds", {})
+        candidates = row.get("ranks", {}).get("control", [])
+        candidate_total += len(candidates)
+        candidate_labeled += sum(doc_id in labels for doc_id in candidates)
+        for candidate in row.get("judgment", {}).get("candidates", []):
+            doc_id = candidate["id"]
+            if doc_id in labels:
+                candidate_observed += 1
+                candidate_correct += candidate["kind"] == labels[doc_id]
     return {
         "observed": len(observed),
         "total": len(rows),
@@ -101,7 +104,13 @@ def summarize_judgments(rows, queries, documents, supported=True):
         "query_kind_total": kind_total,
         "query_kind_accuracy_observed": ratio(kind_correct, len(kind_rows)),
         "query_kind_accuracy_full": ratio(kind_correct, kind_total) if attempted else None,
-        "candidate_kind_correct": sum(a == b for a, b in pairs),
-        "candidate_kind_observed": len(pairs),
-        "candidate_kind_accuracy_observed": ratio(sum(a == b for a, b in pairs), len(pairs)),
+        "candidate_kind_total": candidate_total,
+        "candidate_kind_labeled": candidate_labeled,
+        "candidate_kind_unlabeled": candidate_total - candidate_labeled,
+        "candidate_kind_label_coverage": ratio(candidate_labeled, candidate_total),
+        "candidate_kind_correct": candidate_correct,
+        "candidate_kind_observed": candidate_observed,
+        "candidate_kind_coverage": ratio(candidate_observed, candidate_labeled),
+        "candidate_kind_accuracy_observed": ratio(candidate_correct, candidate_observed),
+        "candidate_kind_accuracy_full": ratio(candidate_correct, candidate_labeled) if attempted else None,
     }

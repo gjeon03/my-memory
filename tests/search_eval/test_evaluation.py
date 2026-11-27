@@ -1,8 +1,10 @@
 """Offline contract tests. All HTTP test traffic terminates on ephemeral loopback servers."""
 
 import copy
+import io
 import json
 import os
+import sqlite3
 import tempfile
 import threading
 import unittest
@@ -10,6 +12,7 @@ from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
+from urllib.error import HTTPError
 
 from scripts.search_eval.adapters import (
     EmbeddingClient,
@@ -108,6 +111,10 @@ class CorpusTests(unittest.TestCase):
             lambda c: c["queries"][0].update(relevant={"missing": 1}),
             lambda c: c["queries"][0].update(relevant={"d084": 1}),
             lambda c: c["queries"][0].update(expected_kind="guessed"),
+            lambda c: c["queries"][0].update(candidate_kinds={"d001": "guessed"}),
+            lambda c: c["queries"][0].update(candidate_kinds={"d084": "irrelevant"}),
+            lambda c: c["queries"][0].update(candidate_kinds={"missing": "decision"}),
+            lambda c: c["queries"][0].update(candidate_kinds=[]),
             lambda c: c["documents"][0].update(timestamp="yesterday"),
         ):
             with self.subTest(mutate=mutate):
@@ -126,15 +133,23 @@ class CorpusTests(unittest.TestCase):
             dict(d[2], id="c", text="unrelated"),
             dict(d[21], id="foreign", text="abc foo"),
         ]
-        index = SearchIndex(docs)
-        self.addCleanup(index.db.close)
-        q = {"text": "ABC", "project": "maru"}
-        self.assertEqual(index.literal(q), ["a", "b"])
-        self.assertEqual(set(index.lexical(q)), {"a", "b"})
-        self.assertEqual(index.lexical(dict(q, text="%")), ["a"])
-        self.assertEqual(index.literal(dict(q, text="oo %")), ["a"])
-        self.assertEqual(index.lexical(dict(q, text='" OR "')), [])
-        self.assertEqual(index.literal(dict(q, text="")), [])
+        with SearchIndex.open(docs) as index:
+            q = {"text": "ABC", "project": "maru"}
+            self.assertEqual(index.literal(q), ["a", "b"])
+            self.assertEqual(set(index.lexical(q)), {"a", "b"})
+            self.assertEqual(index.lexical(dict(q, text="%")), ["a"])
+            self.assertEqual(index.literal(dict(q, text="oo %")), ["a"])
+            self.assertEqual(index.lexical(dict(q, text='" OR "')), [])
+            self.assertEqual(index.literal(dict(q, text="")), [])
+        with self.assertRaises(sqlite3.ProgrammingError):
+            index.db.execute("SELECT 1")
+        broken_build = sqlite3.connect(":memory:")
+        with patch("sqlite3.connect", return_value=broken_build):
+            with self.assertRaises(KeyError):
+                with SearchIndex.open([{}]):
+                    self.fail("invalid document unexpectedly created an index")
+        with self.assertRaises(sqlite3.ProgrammingError):
+            broken_build.execute("SELECT 1")
 
     def test_artifacts_reject_tamper_foreign_scope_and_missing_queries(self):
         qs, docs = self.corpus["queries"][:2], self.corpus["documents"]
@@ -202,6 +217,34 @@ class MetricTests(unittest.TestCase):
         self.assertIsNone(
             summarize_judgments(all_failed, queries, {}, supported=False)["no_evidence_accuracy_full"]
         )
+
+    def test_only_explicit_query_candidate_relations_are_scored(self):
+        corpus = load_corpus(CORPUS)
+        q1, q2 = corpus["queries"][0], corpus["queries"][4]
+        rows = []
+        for q, predicted in ((q1, "decision"), (q2, "superseded")):
+            j = judgment(["d004", "d005"])
+            j["candidates"][0]["kind"] = predicted
+            rows.append(
+                {"id": q["id"], "attempted": True, "ranks": {"control": ["d004", "d005"]}, "judgment": j}
+            )
+        queries = {q["id"]: q for q in (q1, q2)}
+        frozen = summarize_judgments(rows, queries, {})
+        self.assertEqual(frozen["candidate_kind_unlabeled"], 4)
+        self.assertEqual(frozen["candidate_kind_label_coverage"], 0)
+        self.assertIsNone(frozen["candidate_kind_accuracy_observed"])
+        self.assertIsNone(frozen["candidate_kind_accuracy_full"])
+
+        q1["candidate_kinds"] = {"d004": "decision"}
+        q2["candidate_kinds"] = {"d004": "superseded", "d005": "irrelevant"}
+        validate_corpus(corpus)
+        result = summarize_judgments(rows, queries, {})
+        self.assertEqual(result["candidate_kind_labeled"], 3)
+        self.assertEqual(result["candidate_kind_label_coverage"], 0.75)
+        self.assertEqual(result["candidate_kind_unlabeled"], 1)
+        self.assertEqual(result["candidate_kind_observed"], 3)
+        self.assertEqual(result["candidate_kind_accuracy_observed"], 2 / 3)
+        self.assertNotIn("candidate_kinds", public_query(q2))
 
     def test_scoped_cosine(self):
         docs = [{"id": "a", "project": "x"}, {"id": "b", "project": "y"}, {"id": "c", "project": "x"}]
@@ -362,6 +405,27 @@ class RunnerTests(unittest.TestCase):
         return parser().parse_args(
             ["--mode", mode, "--output", str(self.root / "out.json"), *map(str, extra)]
         )
+
+    def test_stalled_http_error_body_preserves_status_and_next_query(self):
+        class StalledBody(io.BytesIO):
+            def read(self, *args):
+                raise TimeoutError("simulated stalled body")
+
+        corpus = load_corpus(CORPUS)
+        queries = corpus["queries"][:2]
+        pools = {queries[0]["id"]: ["d001"], queries[1]["id"]: ["d026"]}
+        path = self.root / "pools.json"
+        write_json(path, candidate_artifact(PINNED_SHA256, queries, {}, pools))
+        args = self.args("rerank", "--provider", "llama", "--model", "m", "--candidates", path, "--limit", 2)
+        stalled = HTTPError("http://127.0.0.1", 502, "Bad Gateway", {}, StalledBody())
+        good = io.BytesIO(b'{"results":[{"index":0,"relevance_score":1}]}')
+        with patch("urllib.request.OpenerDirector.open", side_effect=[stalled, good]):
+            run(args)
+        saved = decode(Path(args.output).read_bytes())
+        self.assertEqual(saved["error_queries"], 1)
+        self.assertEqual(saved["query_results"][0]["error"], "HTTP 502")
+        self.assertIn("TimeoutError", saved["query_results"][0]["trials"][0]["raw"])
+        self.assertEqual(saved["query_results"][1]["ranks"]["rerank"], ["d026"])
 
     def test_embeddings_and_candidate_roundtrip(self):
         cache, pools = self.root / "vectors.json", self.root / "pools.json"

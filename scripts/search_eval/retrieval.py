@@ -7,6 +7,7 @@ import os
 import re
 import sqlite3
 import tempfile
+from contextlib import closing, contextmanager
 from datetime import datetime
 from pathlib import Path
 
@@ -86,8 +87,14 @@ def validate_corpus(corpus):
         require(q.get("project") is None or q["project"] in projects, "unknown query project")
         require("expected_kind" not in q or q["expected_kind"] in KINDS, "unknown query kind")
         require(isinstance(q.get("relevant"), dict), "invalid graded reference map")
-        for doc_id, grade in q["relevant"].items():
-            require(doc_id in docs and type(grade) is int and 0 <= grade <= 3, "invalid graded reference")
+        candidate_kinds = q.get("candidate_kinds", {})
+        require(isinstance(candidate_kinds, dict), "invalid candidate relation map")
+        for kind in candidate_kinds.values():
+            require(kind in KINDS, "unknown candidate relation")
+        for grade in q["relevant"].values():
+            require(type(grade) is int and 0 <= grade <= 3, "invalid graded reference")
+        for doc_id in q["relevant"].keys() | candidate_kinds.keys():
+            require(doc_id in docs, "unknown reference document")
             require(
                 not q.get("project") or docs[doc_id]["project"] == q["project"],
                 "reference outside query project",
@@ -108,8 +115,14 @@ def public_document(d):
 
 
 class SearchIndex:
-    def __init__(self, documents):
-        self.db = sqlite3.connect(":memory:")
+    @classmethod
+    @contextmanager
+    def open(cls, documents):
+        with closing(sqlite3.connect(":memory:")) as db:
+            yield cls(db, documents)
+
+    def __init__(self, db, documents):
+        self.db = db
         self.db.execute("CREATE TABLE docs(id TEXT, session TEXT, project TEXT, stamp REAL, body TEXT)")
         self.db.executemany(
             "INSERT INTO docs VALUES (?,?,?,?,?)",

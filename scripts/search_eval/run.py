@@ -6,6 +6,7 @@ import math
 import os
 import sys
 import time
+from contextlib import nullcontext
 from pathlib import Path
 
 from .adapters import EmbeddingClient, JudgeClient, ProviderError, RerankClient, redact
@@ -172,12 +173,17 @@ def run(a):
     require(
         not cloud or corpus_sha == PINNED_SHA256, "Google requires the pinned repository synthetic corpus"
     )
+    public_docs = [public_document(d) for d in corpus["documents"]]
+    resources = SearchIndex.open(public_docs) if a.mode in ("baseline", "embed") else nullcontext()
+    with resources as index:
+        return evaluate(a, corpus, corpus_sha, public_docs, index)
+
+
+def evaluate(a, corpus, corpus_sha, public_docs, index):
     queries = corpus["queries"][: a.limit]
     qmap = {q["id"]: q for q in queries}
     docs = corpus["documents"]
     dmap = {d["id"]: d for d in docs}
-    public_docs = [public_document(d) for d in docs]
-    index = SearchIndex(public_docs) if a.mode in ("baseline", "embed") else None
     fixed = load_candidates(a.candidates, corpus_sha, queries, docs) if a.candidates else None
     output = {
         "version": 1,
@@ -187,7 +193,9 @@ def run(a):
         "candidate_artifact_sha256": fixed and fixed["artifact_sha256"],
         "query_results": [],
     }
-    unavailable = cloud and not (os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY"))
+    unavailable = a.provider in ("google-decision", "google-generate") and not (
+        os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
+    )
     client = None
     prep_error = None
     if a.mode != "baseline":

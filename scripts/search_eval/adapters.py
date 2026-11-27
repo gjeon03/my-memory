@@ -88,8 +88,11 @@ class Client:
             with self.opener.open(request, timeout=self.timeout) as response:
                 body = response.read()
         except HTTPError as exc:
-            with exc:
-                detail = exc.read(8192).decode("utf-8", errors="replace")
+            try:
+                with exc:
+                    detail = exc.read(8192).decode("utf-8", errors="replace")
+            except (OSError, HTTPException) as read_error:
+                detail = f"failed to read HTTP error body: {type(read_error).__name__}"
             raise ProviderError(f"HTTP {exc.code}", redact(detail)) from None
         except (URLError, TimeoutError, OSError, HTTPException) as exc:
             raise ProviderError(f"transport: {type(exc).__name__}: {redact(str(exc))}") from None

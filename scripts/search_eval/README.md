@@ -44,7 +44,7 @@ Google 실행은 환경에서 `GEMINI_API_KEY` 또는 `GOOGLE_API_KEY`를 읽는
 - BM25는 질의 단어 내 모든 고유 3문자 조각을 OR로 조회한다. 3문자 조각이 없으면 원문 포함 검색을 수행한다. 코사인과 BM25 모두 프로젝트 조건으로 후보를 제한한다. BM25의 역문서빈도는 전체 인덱스에서 구한다. RRF는 각 목록의 1부터 시작하는 순위에 대해 `1 / (60 + rank)`를 더하며, 동점은 문서 ID순이다.
 - `query_results`에 원래 후보 순서, 모델 순위, 처리 시간과 오류가 저장된다. `document_encoding`의 배치 시간과 캐시 사용 여부를 확인한다. 캐시 사용 시 준비 시간은 파일 읽기와 검증 시간이다. `trials`의 각 시간 단위는 초다.
 - `aggregate`, `by_category`는 답이 있는 질의에 대해 Recall@10/20, MRR@10, nDCG@10을 계산한다. `full_scope`는 실패를 0점 처리한다. `successful_scope`는 성공한 질의만 다룬다. 공급자를 전혀 실행하지 못하면 품질 값은 null이다. 후보 제어군은 모델 실행 여부와 독립적으로 계산한다. `candidate_recall`은 재순위화 직전 후보가 포함한 양성 문서의 비율을 답할 수 있는 질의에 걸쳐 평균한 값이다.
-- `judgment_metrics`에는 답변 가능성 정확도, 무근거 질의에서 잘못 답할 수 있다고 한 횟수, 관측 건수와 전체 분모가 있다. `false_answerable_rate_observed`와 `no_evidence_coverage`를 같이 읽는다. `no_evidence_accuracy_full`은 올바르게 무근거로 판정한 수를 전체 무근거 질의 수로 나눈다. 응답 누락도 전체 정확도에 반영한다. 관계 평가는 질의 전체의 기대 상태와 후보별 관계를 별도로 센다. 관련성 0인 후보의 관계 정답은 irrelevant이며, 양성 후보는 문서에 부여한 상태를 사용한다. 판정 기능이 없는 공급자는 정확도 null과 관측 0건으로 표시한다.
+- `judgment_metrics`에는 답변 가능성 정확도, 무근거 질의에서 잘못 답할 수 있다고 한 횟수, 관측 건수와 전체 분모가 있다. `false_answerable_rate_observed`와 `no_evidence_coverage`를 같이 읽는다. `no_evidence_accuracy_full`은 올바르게 무근거로 판정한 수를 전체 무근거 질의 수로 나눈다. 응답 누락도 전체 정확도에 반영한다. 질의 상태는 `expected_kind`, 후보 관계는 질의별 선택 항목 `candidate_kinds`(문서 ID→관계)로 채점한다. 고정 코퍼스에는 후보 관계 정답이 없어 후보별 예측만 보존한다. `candidate_kind_label_coverage`는 전체 후보 쌍 중 관계 정답이 있는 비율이고, `candidate_kind_coverage`는 정답이 있는 쌍 중 유효한 예측을 받은 비율이다. 판정 기능이 없는 공급자는 정확도 null과 관측 0건으로 표시한다.
 - 일반 판정 모델은 빈 풀도 평가한다. 후보 ID의 누락·중복·추가, 비유한 점수, 잘린 생성 및 잘못된 JSON은 실패 표본이다. `superseded`는 명시적으로 철회되거나 대체된 과거 결정에 붙인다.
 
 ## 데이터 경계와 재현
