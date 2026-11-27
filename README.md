@@ -4,6 +4,8 @@
 
 **2026-11-26 · 보관·검색 1단계 로컬 앱을 실행할 수 있다.** Claude Code와 Codex의 JSONL 대화를 명시적으로 연결하고, 원본이 이동하거나 사라진 뒤에도 보관본을 읽고 검색할 수 있다. [실행 검증](docs/research/archive-validation.md)
 
+2026-11-27에는 합성 자료로 임베딩·재순위화·판단 모델을 별도로 비교했다. 제품 앱에 모델을 설치하거나 검색 기본값을 바꾸지는 않았다. [검색 모델 비교](docs/research/search-evaluation.md)
+
 진행 순서는 기획 → 디자인 → 개발이다. 사용자가 따뜻한 회색·주황색 스타일을 확정한 뒤 개발을 지시했다. 이번 구현 범위는 Claude Code·Codex 기록의 독립 보관과 네이티브 앱 검색이다. [구현 계획](docs/superpowers/plans/2026-11-26-archive-vertical-slice.md)
 
 2026-11-25 대화에서 합의한 방향을 정리했다. 사용자가 정한 프로젝트 이름은 My Memory이며 기존 Runwick 및 Pinloom과 독립된 저장소다. 기존 앱의 코드, 설정, 데이터는 변경하지 않는다.
@@ -46,6 +48,7 @@ cargo run --locked --bin my-memory -- --data-dir .local/demo
 | --- | --- |
 | [로컬 개발](docs/development.md) | 빌드·실행 방법, 현재 구현 범위와 제약 |
 | [실행 검증](docs/research/archive-validation.md) | 테스트·검색 성능·네이티브 화면의 실행 근거 |
+| [검색 모델 비교](docs/research/search-evaluation.md) | 합성 자료의 임베딩·재순위화·판단 결과와 미측정 항목 |
 | [기반 결정](docs/research/foundation-decision.md) | 고정 Wake 소스의 격리 검증과 독립 저장소 선택 이유 |
 | [기획 인계서](docs/planning-handoff.md) | 기획 당시 확정 사항, 기능별 필요 정보·행동, 후속 검증 |
 | [제품 기획](docs/superpowers/specs/2026-11-25-local-conversation-memory-design.md) | 요구사항, 사용자 흐름, MVP, 수용 기준 |
