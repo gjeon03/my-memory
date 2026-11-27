@@ -65,7 +65,7 @@ self.assertEqual(reciprocal_rank_fusion([["a", "b"], ["b", "a"]]), ["a", "b"])
 - [x] Reuse one fixed candidate file for each reranking/judgment comparison. Run reachable local reranker and local judgment model; cloud adapters run only if keys are provided. Missing key is a recorded blocker for cloud measurements, not a blocker for local work.
 - [x] Compare quality by query category as well as overall. Report queries with regressions and examples of missed/incorrect evidence; do not tune the corpus after seeing results and call it held-out.
 - [x] Record measured vs unmeasured candidates, limited dataset scope, model memory vs application idle memory, and a provisional recommendation. Keep production default unchanged until the evidence supports it.
-- [ ] Run evaluator tests and Rust `cargo fmt --check`, `cargo check --all-targets --locked`, `cargo clippy --all-targets --locked -- -D warnings`, `cargo test --locked`; validate local documentation links and `git diff --check`. Perform focused evaluator review and final review, fix material findings, leave all outputs reviewable locally.
+- [x] Run evaluator tests and Rust `cargo fmt --check`, `cargo check --all-targets --locked`, `cargo clippy --all-targets --locked -- -D warnings`, `cargo test --locked`; validate local documentation links and `git diff --check`. Perform focused evaluator review and final review, fix material findings, leave all outputs reviewable locally.
 
 ## Completion boundary
 

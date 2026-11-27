@@ -122,8 +122,20 @@ Google 키가 없어 Decision 1은 42개 모두 `unavailable`, HTTP 호출 0건�
 - `qwen-judge-results.json`, `gemma-judge-results.json`, `google-decision-results.json`
 - `*-process.json`: 명령어·코드 지문·서버 준비·RSS 샘플
 
+Ollama는 기존 모델 캐시를 읽는 별도 서버를 아래 설정으로 시작했다. `${HOME}`는 재현할 사용자의 홈 경로를 뜻하며 모델 설치·다운로드 명령이 아니다. BGE와 Gemma는 이 서버에서 동시에 실행하지 않았다. 해당 환경 값도 집계 JSON의 `process.server_environment`에 기록했다.
+
+```sh
+OLLAMA_HOST=127.0.0.1:18494 \
+OLLAMA_MODELS="$HOME/.ollama/models" \
+OLLAMA_NO_CLOUD=1 OLLAMA_NUM_PARALLEL=1 \
+OLLAMA_MAX_LOADED_MODELS=1 OLLAMA_KEEP_ALIVE=2m \
+/opt/homebrew/bin/ollama serve
+```
+
 원시 추론은 평가 도구를 마무리하는 동안 수행했다. `*-process.json`의 코드 지문은 실행 종료 시 디스크에 있던 파일의 관찰값이며 프로세스가 로드했던 모든 모듈의 지문을 보장하지 않는다. 검토 수정은 전송 오류 보존·SQLite 연결 종료·질문별 후보 관계 채점에 한정했고, 고정 코퍼스·프롬프트·추론 설정·검색 순위 계산은 바꾸지 않았다. 원시 결과는 보존한 채 최종 채점 코드로 관계 지표를 재집계했다. 최종 집계의 `scoring_code_sha256`과 원시 추론 파일 지문을 구분한다.
 
 검증: 평가 테스트 **17개**가 Python 경고를 오류로 처리한 상태에서 통과했고 Ruff·mypy·compileall도 통과했다. Rust `fmt --check`, `check --all-targets --locked`, `clippy --all-targets --locked -- -D warnings`, `test --locked`를 실행했고 기존 **24개 테스트**가 통과했다. 제품 `src/`·Cargo 설정은 기준 커밋 대비 변경이 없다. 소유한 연구용 서버는 모두 종료했으며 기존 Ollama 서버는 그대로 두었다.
+
+독립 최종 검토에서 원시 결과 8개의 지문·주요 지표·실패 수·공통 후보를 확인했고 중대한 미해결 지적은 없었다. 재현용 Ollama 환경 기록을 보완했다. 채점 함수의 미사용 호환 인자는 동작에 영향을 주지 않아 유지했다.
 
 이 예비 비교는 84개 짧은 구간만 다룬다. 수만 세션, 긴 문맥, 독립 정답 평가, 실제 사용자 표현, 전체 앱 지연, 유휴 전력, 모델 캐시/언로드 정책은 아직 측정하지 않았다. 해당 조건을 검증하기 전에 생산 환경의 품질이나 경량성을 보장하지 않는다.

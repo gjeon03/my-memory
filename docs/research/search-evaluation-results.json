@@ -1935,7 +1935,16 @@
           "scripts/search_eval/__init__.py": "37d437521ea930279f2e2e71fffb5f9a6e70b6ea9c814fd7de7c4bbb1e2feded",
           "scripts/search_eval/retrieval.py": "6a5b3bdd3324cf69889dbc0144c3893a9ab976f9a6d119ae8777165401e43ef9",
           "scripts/search_eval/adapters.py": "d335fa76e1e30c5f7f60c01cb570be0877be0e1b70f907ff615d812d88c91c64"
-        }
+        },
+        "server_environment": {
+          "OLLAMA_HOST": "127.0.0.1:18494",
+          "OLLAMA_MODELS": "${HOME}/.ollama/models",
+          "OLLAMA_NO_CLOUD": "1",
+          "OLLAMA_NUM_PARALLEL": "1",
+          "OLLAMA_MAX_LOADED_MODELS": "1",
+          "OLLAMA_KEEP_ALIVE": "2m"
+        },
+        "server_environment_note": "Allowlisted settings from the experiment launcher; HOME is a reproduction placeholder for the existing installed model cache."
       },
       "process_sha256": "64e2e36bf5cffee2fe581fab47472403e15bb34f55fbdb05d04cf52d57e38d39"
     },
@@ -3390,7 +3399,16 @@
           "scripts/search_eval/__init__.py": "37d437521ea930279f2e2e71fffb5f9a6e70b6ea9c814fd7de7c4bbb1e2feded",
           "scripts/search_eval/retrieval.py": "d42253f02bc4496e55e36b707c2fcac713a83d878904baad9b17e04590c38687",
           "scripts/search_eval/adapters.py": "0be2091109c5afc2e02d62518f4ba9464374301238a637170bdb2d6df299f919"
-        }
+        },
+        "server_environment": {
+          "OLLAMA_HOST": "127.0.0.1:18494",
+          "OLLAMA_MODELS": "${HOME}/.ollama/models",
+          "OLLAMA_NO_CLOUD": "1",
+          "OLLAMA_NUM_PARALLEL": "1",
+          "OLLAMA_MAX_LOADED_MODELS": "1",
+          "OLLAMA_KEEP_ALIVE": "2m"
+        },
+        "server_environment_note": "Allowlisted settings from the experiment launcher; HOME is a reproduction placeholder for the existing installed model cache."
       },
       "process_sha256": "e7934985e127f0133b27aa02e9a08f774b33501a349ba3a8d5aac5ac56ba69bc"
     },
