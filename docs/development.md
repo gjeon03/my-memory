@@ -1,6 +1,6 @@
 # 로컬 개발과 검증
 
-2026-11-26. 첫 개발 범위는 Claude Code·Codex 대화의 독립 보관과 네이티브 앱 검색이다. [검증 기록](research/archive-validation.md)
+2026-11-30. Claude Code·Codex 대화의 독립 보관·원문 검색에 로컬 의미 검색과 선택형 Google 근거 확인을 추가했다. [보관 검증](research/archive-validation.md) · [검색 검증](research/semantic-search-validation.md) · [검색 사용법](search.md)
 
 ## 프로젝트 경계
 
@@ -19,7 +19,7 @@
 open "dist/My Memory.app"
 ```
 
-스크립트는 현재 호스트의 `aarch64-apple-darwin` 또는 `x86_64-apple-darwin` 타깃을 명시해 `Cargo.lock` 기준의 `release` 바이너리를 빌드한다. 앱 번들 ID는 `local.mymemory.app`이며 버전은 Cargo 패키지에서 가져온다. 로컬 번들은 현재 시스템에서 직접 연다. 공개 배포용 서명·공증·설치·자동 업데이트는 5단계에서 다룬다. 앱을 종료한 상태에서 번들을 갱신한다.
+스크립트는 Apple Silicon의 `aarch64-apple-darwin` 타깃을 명시해 `Cargo.lock` 기준의 `release` 바이너리를 빌드한다. 현재 모델 런타임 번들은 ARM64만 지원한다. 앱 번들 ID는 `local.mymemory.app`이며 버전은 Cargo 패키지에서 가져온다. 로컬 번들은 현재 시스템에서 직접 연다. 공개 배포용 서명·공증·설치·자동 업데이트는 5단계에서 다룬다. 앱을 종료한 상태에서 번들을 갱신한다.
 
 별도 보관소를 지정해 번들을 직접 실행할 수도 있다. 인자를 주지 않으면 `~/Library/Application Support/My Memory`를 사용한다.
 
@@ -32,6 +32,14 @@ open "dist/My Memory.app"
 ```sh
 cargo run --locked --bin my-memory -- --data-dir .local/demo
 ```
+
+Cargo 개발 실행에서 의미 검색을 사용하려면 고정 런타임을 한 번 준비한다. 기존 연구 다운로드가 유효하면 재사용하고, 없으면 공식 릴리스에서 받은 아카이브의 SHA-256을 검증한다.
+
+```sh
+./scripts/provision-llama-macos.sh
+```
+
+기본 설치 위치는 `target/Resources/llama-b12774`다. 번들 스크립트도 같은 검증 절차로 런타임과 dylib·고지를 `Contents/Resources/llama-b12774`에 포함한다. 모델 가중치·키·대화 DB는 번들에 포함하지 않는다. 가중치는 앱의 **모델 준비**에서 보관소 아래에 내려받는다. 앱 실행에는 Python이나 별도 Ollama가 필요 없다. 개발용 경로 오버라이드는 [검색 사용법](search.md#개발-실행-설정)을 따른다.
 
 이 작업 공간의 `.local/demo`에는 합성 세션 3개가 준비되어 있다. 새 checkout에서 시연 데이터를 만들 때에만 아래 명령을 먼저 실행한다. 목적지가 비어 있지 않으면 덮어쓰지 않고 중단한다.
 
@@ -58,20 +66,23 @@ CLI 명령은 `demo`, `add-source --provider claude|codex PATH`, `collect`, `ses
 ## 개발 검증
 
 ```sh
-cargo fmt --check
+cargo fmt --all --check
 cargo check --all-targets --locked
 cargo clippy --all-targets --locked -- -D warnings
-cargo test --locked
+cargo test --all-targets --locked
 cargo build --release --locked --bins
-sh -n scripts/bundle-macos.sh
+sh -n scripts/bundle-macos.sh scripts/provision-llama-macos.sh
+shellcheck scripts/bundle-macos.sh scripts/provision-llama-macos.sh
 git diff --check
 ```
 
 실제 대화를 테스트 fixture로 복사하지 않는다. 변형·삭제 시험은 테스트가 만든 임시 파일만 대상으로 한다. 보관 대상은 디스크에 기록된 사용자·AI 텍스트다. 알려진 이미지·도구·내부 상태 블록은 건너뛰고, 해석할 수 없는 레코드나 손상된 완전한 줄은 수집 오류로 표시한다. 마지막 줄의 JSON이 완전하면 줄바꿈이 없어도 보관하며, 쓰다 만 JSON은 다음 수집까지 보류한다.
 
+일반 테스트는 다운로드·Google 호출 없이 실행한다. `tests/search_service.rs`의 세 스모크 테스트는 명시적 환경변수가 필요하며 합성 기록만 사용한다. 실행한 조건과 결과는 [검색 검증](research/semantic-search-validation.md)에 기록했다.
+
 ## 개발 단계 구분
 
-첫 보관·검색 버전은 AI 모델 호출 없이 작동한다. 창을 닫거나 `⌘Q`를 누르면 앱과 수집 스레드가 함께 종료된다. 세션 요약·주제 연결·MCP 부트스트랩·전역 단축키·메뉴 막대 상주·추가 CLI·업데이트 배포는 후속 단계다.
+보관·원문 검색은 AI 모델 호출 없이 작동한다. 의미 검색·색인은 로컬 모델을, 근거 확인은 선택한 Google 모델을 사용한다. 수집 이벤트는 모델을 자동 실행하지 않는다. 창을 닫거나 `⌘Q`를 누르면 앱·수집 스레드와 앱 소유 모델이 종료된다. 세션 요약·주제 연결·MCP 부트스트랩·전역 단축키·메뉴 막대 상주·추가 CLI·업데이트 배포는 후속 단계다.
 
 수집 일시정지나 종료 요청 시 이미 시작한 파일의 저장을 마친 다음 멈춘다. 나머지 폴더 전체를 끝낼 때까지 기다리지 않으며, 부분 완료 상태를 전체 수집 성공으로 표시하지 않는다. 재개하면 보관된 발언은 중복하지 않고 남은 파일을 확인한다.
 
@@ -91,6 +102,12 @@ git diff --check
 | SQLite 3.54.1 | `libsqlite3-sys`에 포함된 원문 DB·검색 엔진 | Public Domain |
 | `rustix` 1.1.6 | 읽기 전용 경로 순회와 파일 잠금 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT |
 | `anyhow` 1.0.105, `serde` 1.0.229, `serde_json` 1.0.154, `sha2` 0.10.9 | 오류, 레코드 직렬화, 해시 | MIT OR Apache-2.0 |
-| `tempfile` 3.27.0 | 테스트용 임시 저장소 | MIT OR Apache-2.0 |
+| `tempfile` 3.27.0, `getrandom` 0.4.3 | 임시 모델·소켓 경로, 실행별 인증값 | MIT OR Apache-2.0 |
+| `reqwest` 0.13.5, `native-tls` 0.2.18 | 고정 HTTPS 다운로드와 명시적 Google 요청 | MIT OR Apache-2.0 |
+| `tokio` 1.54.1, `hyper` 1.13.0, `hyper-util` 0.1.21, `http-body-util` 0.1.5 | 검색 작업자와 PID 검증된 Unix 소켓 HTTP 연결 | MIT |
+| llama.cpp b12774 | 별도 자식 프로세스의 로컬 추론 | MIT |
+| EmbeddingGemma 2 Q8 GGUF | 요청 시 별도 다운로드하는 로컬 임베딩 | Apache-2.0 |
+
+번들 모델 런타임의 고정 리비전·체크섬·라이선스는 [제3자 고지](THIRD-PARTY-NOTICES.md)에 기록했다.
 
 기본 글꼴 패키지는 Hack, Ubuntu, Noto Emoji 및 아이콘의 글꼴별 고지를 패키지 `fonts/`에 함께 제공한다. 한글 표시에는 macOS 시스템 글꼴도 사용한다. 공개 배포용 전체 전이 의존성 및 글꼴 고지 검토는 5단계에 남아 있다. Wake는 연구 대상으로 고정 리비전을 검증했다. [Wake 라이선스 근거와 리비전](research/upstream-lock.json)

@@ -31,6 +31,7 @@
 - P02·P03·P05의 독립 대화 저장소, SQLite, 키워드 검색을 첫 앱에 적용했다. P08의 첫 두 제공자는 합성 Claude Code·Codex 기록으로 검증했다. [실행 검증](research/archive-validation.md)
 - eframe/egui 네이티브 창에서 지원 폴더 선택과 확인, 파일 변경 감지, 원문·검색을 제공한다. 수집은 창을 닫을 때 종료되며 상주 동작과 MCP 브리지는 후속 과제다. [로드맵](roadmap.md)
 - D17에 따라 별도 브랜치에서 합성 자료로 검색 모델을 비교했다. 모델 없는 원문 검색은 유지하며, 모델 채택·제품 통합은 예비 측정과 구분한다. [검색 모델 비교](research/search-evaluation.md)
+- D18에 따라 EmbeddingGemma 2와 llama.cpp를 로컬 의미 검색에 채택했다. 별도 파생 DB, 사용자 요청 색인, 유휴 모델 종료와 원문 위치 이동을 연결했다. Google 근거 확인은 Decision 1을 초기 선택으로 제공하고 Flash-Lite도 선택할 수 있다. 판정으로 원문 결과를 숨기거나 다시 정렬하지 않는다. [검색 사용법](search.md)
 
 ## 초기 기술·제품 제안
 
@@ -58,10 +59,10 @@
 
 ### 2026-11-30
 
-- D18에 따라 `feat/semantic-search`에서 제품 통합을 시작했다. 원문 검색과 분리된 EmbeddingGemma 2 색인, 선택적 Google 근거 확인을 구현한다. 실제 개인 대화 전송은 앱의 명시적 실행 동작으로 제한한다. [승인 범위](superpowers/specs/2026-11-30-semantic-search-design.md)
+- D18에 따라 `feat/semantic-search`에서 로컬 의미 검색과 선택적 Google 근거 확인을 앱·ARM64 번들에 연결했다. 합성 자료로 증분 재개·장문 원문 이동·실제 모델 호출을 검증했다. 네이티브 창 자동 제어는 도구가 창을 찾지 못해 확인하지 못했으며, egui 렌더 테스트와 구분해 기록했다. [승인 범위](superpowers/specs/2026-11-30-semantic-search-design.md) · [검증 결과](research/semantic-search-validation.md)
 
 - 사용자가 제공한 Gemini 키로 Decision 1과 Gemini 3.5 Flash-Lite를 기존과 같은 합성 질문 42개·공통 후보에서 비교했다. 두 모델 모두 완전한 판정 42/42를 반환했다. [클라우드 후속 비교](research/search-cloud-evaluation.md)
-- Decision 1은 빠른 순위·상태 판단의 우선 시험 후보이며, Flash-Lite도 근거 해석 후보로 유지한다. Decision 1의 근거 유무 오판 3건을 확인해 판정 값만으로 검색 원문을 숨기지 않도록 다음 구현 원칙을 보완했다. 제품 기본 모델 확정이나 실제 개인 기록의 클라우드 전송은 아직 하지 않았다.
+- 비교 단계에서 Decision 1의 근거 유무 오판 3건을 확인해 판정 값만으로 검색 원문을 숨기지 않는 원칙을 세웠다. 이후 D18의 통합에서 Decision 1을 초기 선택, Flash-Lite를 대안으로 제공했다. 실제 개인 기록은 이번 검증에서 클라우드에 전송하지 않았다.
 
 ### 2026-11-27
 

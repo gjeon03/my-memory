@@ -2,9 +2,9 @@
 
 평소 쓰는 AI CLI의 대화를 내 컴퓨터에 모아 두고, 필요할 때 정리하고 다시 찾는 가벼운 macOS 앱.
 
-**2026-11-26 · 보관·검색 1단계 로컬 앱을 실행할 수 있다.** Claude Code와 Codex의 JSONL 대화를 명시적으로 연결하고, 원본이 이동하거나 사라진 뒤에도 보관본을 읽고 검색할 수 있다. [실행 검증](docs/research/archive-validation.md)
+**2026-11-30 · 로컬 의미 검색과 선택형 근거 확인을 추가했다.** Claude Code와 Codex 대화를 독립 보관하고, 원문 검색 또는 로컬 EmbeddingGemma 2로 다시 찾는다. Google 근거 확인은 사용자가 선택한 발췌만 명시적으로 보낼 때 실행한다. [검색 사용법](docs/search.md) · [검색 검증](docs/research/semantic-search-validation.md)
 
-2026-11-27에는 합성 자료로 임베딩·재순위화·판단 모델을 별도로 비교했다. 제품 앱에 모델을 설치하거나 검색 기본값을 바꾸지는 않았다. [검색 모델 비교](docs/research/search-evaluation.md)
+2026-11-27에는 합성 자료로 임베딩·재순위화·판단 모델을 별도로 비교했다. 당시 평가와 이번 제품 통합을 구분하며, 기본 원문 검색은 그대로 유지했다. [검색 모델 비교](docs/research/search-evaluation.md)
 
 진행 순서는 기획 → 디자인 → 개발이다. 사용자가 따뜻한 회색·주황색 스타일을 확정한 뒤 개발을 지시했다. 이번 구현 범위는 Claude Code·Codex 기록의 독립 보관과 네이티브 앱 검색이다. [구현 계획](docs/superpowers/plans/2026-11-26-archive-vertical-slice.md)
 
@@ -12,7 +12,7 @@
 
 ## 앱 실행
 
-로컬 번들을 빌드하려면 macOS 15 이상, Rust/Cargo, Xcode Command Line Tools가 필요하다. 저장소 루트에서 실행하면 `dist/My Memory.app`이 생성되며 Finder에서도 열 수 있다.
+로컬 번들을 빌드하려면 Apple Silicon, macOS 15 이상, Rust/Cargo, Xcode Command Line Tools가 필요하다. 저장소 루트에서 실행하면 `dist/My Memory.app`이 생성되며 Finder에서도 열 수 있다. 고정 llama.cpp 런타임이 포함되고 모델 가중치는 별도로 준비한다.
 
 ```sh
 ./scripts/bundle-macos.sh
@@ -23,6 +23,8 @@ open "dist/My Memory.app"
 
 보관 DB의 기본 위치는 `~/Library/Application Support/My Memory`다. 기록은 등록한 폴더에서만 읽는다. 앱에서 수집 상태·오류를 확인하고 소스별로 일시정지·재개할 수 있다. 창을 닫으면 앱과 수집이 함께 종료된다.
 
+검색은 `⌘F`로 연다. **의미 → 모델 준비 · 약 310 MB → 색인 업데이트** 순서로 준비한 뒤 검색한다. 새 기록의 색인은 직접 업데이트하며, 취소한 작업은 저장된 메시지 다음부터 이어진다. **Google 근거 확인**에서 `.env` 파일을 연결하고 보낼 후보와 모델을 선택할 수 있다. 원문 검색에는 모델이나 API 키가 필요 없다.
+
 개인 기록 없이 살펴보려면 합성 데모를 사용한다. 첫 명령은 새로 만들 때 한 번 실행하고 이후에는 두 번째 명령으로 다시 연다. 이 작업 공간의 `.local/demo`에는 이미 합성 세션 세 개가 준비되어 있다.
 
 ```sh
@@ -30,7 +32,9 @@ cargo run --locked --bin my-memory-cli -- --data-dir .local/demo demo
 cargo run --locked --bin my-memory -- --data-dir .local/demo
 ```
 
-## 제품의 전체 흐름
+## 제품의 전체 흐름과 후속 계획
+
+현재는 앱에서 수동으로 기록 폴더를 연결하고 보관·원문 검색·의미 검색·선택적 근거 확인을 사용할 수 있다. 아래 흐름 중 AI를 통한 연결, 세션 정리·주제, 전역 단축키·MCP는 후속 개발 범위다.
 
 1. 앱을 설치하고 사용할 AI CLI 연결을 선택한다.
 2. 평소 쓰는 AI에게 “내 대화 기록 저장 위치를 찾아 연결해 줘”라고 요청한다.
@@ -47,6 +51,8 @@ cargo run --locked --bin my-memory -- --data-dir .local/demo
 | 문서 | 내용 |
 | --- | --- |
 | [로컬 개발](docs/development.md) | 빌드·실행 방법, 현재 구현 범위와 제약 |
+| [검색 사용법](docs/search.md) | 원문·의미 검색, 색인, 모델 준비, 선택적 Google 근거 확인 |
+| [검색 검증](docs/research/semantic-search-validation.md) | 증분 재개·실제 모델·패키지 검증과 네이티브 화면 검증 한계 |
 | [실행 검증](docs/research/archive-validation.md) | 테스트·검색 성능·네이티브 화면의 실행 근거 |
 | [검색 모델 비교](docs/research/search-evaluation.md) | 합성 자료의 임베딩·재순위화·판단 결과와 미측정 항목 |
 | [기반 결정](docs/research/foundation-decision.md) | 고정 Wake 소스의 격리 검증과 독립 저장소 선택 이유 |
