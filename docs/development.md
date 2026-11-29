@@ -55,7 +55,7 @@ cargo run --locked --bin my-memory-cli -- --data-dir .local/manual collect
 cargo run --locked --bin my-memory-cli -- --data-dir .local/manual search 인증
 ```
 
-CLI 명령은 `demo`, `add-source --provider claude|codex PATH`, `collect`, `sessions`, `search TEXT`를 제공하며 모든 명령에 `--data-dir PATH`가 필요하다. 여러 단어를 단일 검색 인자로 전달하려면 `search "SQLite 마이그레이션"`처럼 인용한다. CLI 실행 파일은 앱 번들과 별도로 빌드된다.
+CLI 명령은 `demo`, `add-source --provider claude|codex PATH`, `collect`, `sessions`, `search TEXT`를 제공하며 모든 명령에 `--data-dir PATH`가 필요하다. 여러 단어를 단일 검색 인자로 전달하려면 `search "SQLite 마이그레이션"`처럼 인용한다. CLI 실행 파일은 앱 번들의 `Contents/MacOS/my-memory-cli`에 포함되며 `cargo build --locked --bin my-memory-cli`로 별도 빌드할 수도 있다.
 
 `sessions`와 `search`는 기존 보관소를 읽기 전용으로 연다. 경로를 잘못 입력하면 오류를 반환하며 새 폴더나 DB를 만들지 않는다. 조회 오류는 앱에서도 빈 검색 결과와 구분해 표시하고 해당 화면에서 다시 시도할 수 있다.
 
