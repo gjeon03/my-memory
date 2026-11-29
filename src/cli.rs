@@ -6,9 +6,10 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 
+use crate::pinloom::PinloomImport;
 use crate::{Archive, Provider, SessionFilter, lock_writer};
 
-const USAGE: &str = "my-memory-cli --data-dir PATH demo | add-source --provider claude|codex PATH | collect | sessions | search TEXT";
+const USAGE: &str = "my-memory-cli --data-dir PATH demo | add-source --provider claude|codex PATH | collect | sessions | search TEXT | inspect-pinloom FILE | import-pinloom FILE --apply";
 
 fn write_records(path: &Path, records: &[Value]) -> Result<()> {
     let mut writer = BufWriter::new(fs::File::create_new(path)?);
@@ -173,6 +174,19 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> Result<()> {
                     100
                 )?)?
             );
+            Ok(())
+        }
+        (Some("inspect-pinloom"), [path]) => {
+            let input = PinloomImport::read(Path::new(path))?;
+            println!("{}", serde_json::to_string_pretty(input.preview())?);
+            Ok(())
+        }
+        (Some("import-pinloom"), [path, apply]) if apply == "--apply" => {
+            let input = PinloomImport::read(Path::new(path))?;
+            let _owner = lock_writer(&data)?;
+            let report = Archive::open(&data)?.import_pinloom(&input, |_| true)?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            ensure!(report.error.is_none(), "Pinloom import did not complete");
             Ok(())
         }
         _ => bail!("{USAGE}"),

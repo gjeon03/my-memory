@@ -288,7 +288,7 @@ fn compatible(tx: &Transaction<'_>, id: &str, parsed: &Transcript) -> Result<boo
     Ok(true)
 }
 
-fn persist_session(
+pub(crate) fn persist_session(
     tx: &Transaction<'_>,
     provider: Provider,
     parsed: &Transcript,
