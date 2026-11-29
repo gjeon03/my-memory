@@ -1,4 +1,4 @@
-use super::{MemoryApp, theme::*};
+use super::{MemoryApp, pinloom_import, theme::*};
 use eframe::egui::{self, Label, ScrollArea, TextEdit, Ui};
 use my_memory::{Provider, runtime::Command};
 use std::path::PathBuf;
@@ -13,8 +13,8 @@ pub(super) struct Registration {
 
 impl MemoryApp {
     pub(super) fn connections(&mut self, ui: &mut Ui) {
-        ScrollArea::vertical().auto_shrink([false,false]).show(ui, |ui| {
-            ui.set_max_width(940.);
+        ScrollArea::vertical().id_salt("connection_settings").auto_shrink([false,false]).show(ui, |ui| {
+            ui.set_max_width(ui.available_width().min(940.));
             ui.horizontal_wrapped(|ui| {
                 ui.label(title("연결"));
                 if primary(ui, "기록 폴더 추가").clicked() { self.registration.open = true; }
@@ -50,6 +50,14 @@ impl MemoryApp {
                 }
             }
             if let Some((id,enabled)) = toggle { self.command(Command::SetEnabled(id,enabled)); }
+            ui.add_space(10.);
+            self.pinloom_import.show(ui, &self.runtime);
+            if let Some(snapshot) = &self.snapshot {
+                ui.add_space(4.);
+                pinloom_import::show_history(ui, &snapshot.pinloom_imports);
+            }
+            ui.add_space(10.);
+            self.mcp_connection.show(ui);
         });
     }
     fn registration_form(&mut self, ui: &mut Ui) {

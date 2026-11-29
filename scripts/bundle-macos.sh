@@ -24,28 +24,56 @@ project_dir=$(pwd -P)
 dist="$project_dir/dist"
 bundle_name='My Memory.app'
 bundle_id=local.mymemory.app
+executables='my-memory my-memory-cli my-memory-mcp'
+notice=THIRD-PARTY-NOTICES.md
+license=rmcp-3.12.0-LICENSE.txt
+llama_runtime=llama-b12774
 
-validate_destination() {
-  destination="$dist/$bundle_name"
-  for directory in "$dist" "$destination" "$destination/Contents" "$destination/Contents/MacOS" "$destination/Contents/Resources"; do
-    if [ -L "$directory" ] || { [ -e "$directory" ] && [ ! -d "$directory" ]; }; then
-      printf 'Not a regular directory: %s\n' "$directory" >&2
-      exit 1
-    fi
+validate_directory() {
+  if [ -L "$1" ] || { [ -e "$1" ] && [ ! -d "$1" ]; }; then
+    printf 'Not a regular directory: %s\n' "$1" >&2
+    exit 1
+  fi
+}
+
+validate_bundle() {
+  destination=$1
+  contents="$destination/Contents"
+  macos="$contents/MacOS"
+  resources="$contents/Resources"
+  for directory in "$destination" "$contents" "$macos" "$resources" "$resources/licenses" "$resources/$llama_runtime"; do
+    validate_directory "$directory"
+  done
+
+  for path in "$contents/Info.plist" "$resources/$notice" "$resources/licenses/$license" "$resources/$llama_runtime/$notice"; do
+    validate_optional_file "$path"
+  done
+  for name in $executables; do
+    validate_optional_file "$macos/$name"
   done
 
   if [ -d "$destination" ]; then
-    for path in "$destination/Contents/Info.plist" "$destination/Contents/MacOS/my-memory"; do
-      if [ -L "$path" ] || [ ! -f "$path" ]; then
-        printf 'Cannot update an unrecognized bundle: %s\n' "$destination" >&2
-        exit 1
-      fi
-    done
-    if [ "$(plutil -extract CFBundleIdentifier raw -o - "$destination/Contents/Info.plist")" != "$bundle_id" ]; then
+    if [ ! -f "$contents/Info.plist" ] || [ ! -f "$macos/my-memory" ]; then
+      printf 'Cannot update an unrecognized bundle: %s\n' "$destination" >&2
+      exit 1
+    fi
+    if [ "$(plutil -extract CFBundleIdentifier raw -o - "$contents/Info.plist")" != "$bundle_id" ]; then
       printf 'Cannot replace a different application: %s\n' "$destination" >&2
       exit 1
     fi
   fi
+}
+
+validate_optional_file() {
+  if [ -L "$1" ] || { [ -e "$1" ] && [ ! -f "$1" ]; }; then
+    printf 'Not a regular file: %s\n' "$1" >&2
+    exit 1
+  fi
+}
+
+validate_destination() {
+  validate_directory "$dist"
+  validate_bundle "$dist/$bundle_name"
 }
 
 check_output_location() {
@@ -57,12 +85,15 @@ check_output_location() {
 }
 
 validate_destination
-cargo build --release --locked --bin my-memory --target "$target" --target-dir "$project_dir/target"
-binary="$project_dir/target/$target/release/my-memory"
-if [ "$(lipo -archs "$binary")" != "$architecture" ]; then
-  printf 'Expected a release executable for the local architecture: %s\n' "$binary" >&2
-  exit 1
-fi
+cargo build --release --locked --bin my-memory --bin my-memory-cli --bin my-memory-mcp \
+  --target "$target" --target-dir "$project_dir/target"
+release="$project_dir/target/$target/release"
+for name in $executables; do
+  if [ "$(lipo -archs "$release/$name")" != "$architecture" ]; then
+    printf 'Expected a release executable for the local architecture: %s\n' "$release/$name" >&2
+    exit 1
+  fi
+done
 package_id=$(cargo pkgid --locked)
 version=${package_id##*#}
 version=${version##*@}
@@ -86,7 +117,9 @@ bundle="./$bundle_name"
 staging_dir=$(mktemp -d ./.my-memory.XXXXXX)
 staged_bundle="$staging_dir/$bundle_name"
 staged_info="$staged_bundle/Contents/Info.plist"
-staged_executable="$staged_bundle/Contents/MacOS/my-memory"
+staged_macos="$staged_bundle/Contents/MacOS"
+staged_resources="$staged_bundle/Contents/Resources"
+original_identity=''
 
 cleanup() {
   rm -rf "$staging_dir"
@@ -94,9 +127,33 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 
-mkdir -p "$staged_bundle/Contents/MacOS"
-install -m 755 "$binary" "$staged_executable"
-cat > "$staged_info" <<EOF
+if [ -d "$bundle" ]; then
+  original_identity=$(stat -f '%d:%i' "$bundle")
+  ditto "$bundle" "$staged_bundle"
+  validate_bundle "$staged_bundle"
+fi
+
+mkdir -p "$staged_macos" "$staged_resources/licenses"
+for name in $executables; do
+  install -m 755 "$release/$name" "$staging_dir/$name"
+  mv -f "$staging_dir/$name" "$staged_macos/$name"
+done
+install -m 644 "$project_dir/docs/$notice" "$staging_dir/$notice"
+mv -f "$staging_dir/$notice" "$staged_resources/$notice"
+install -m 644 "$project_dir/docs/licenses/$license" "$staging_dir/$license"
+mv -f "$staging_dir/$license" "$staged_resources/licenses/$license"
+
+staged_runtime="$staged_resources/$llama_runtime"
+# The generated notice can change independently of the verified upstream runtime.
+if [ -d "$staged_runtime" ]; then
+  install -m 644 "$staged_resources/$notice" "$staging_dir/$notice"
+  mv -f "$staging_dir/$notice" "$staged_runtime/$notice"
+fi
+"$project_dir/scripts/provision-llama-macos.sh" "$staged_resources" >/dev/null
+sed 's#](licenses/#](../licenses/#g' "$staged_resources/$notice" > "$staging_dir/$notice"
+mv -f "$staging_dir/$notice" "$staged_runtime/$notice"
+
+cat > "$staging_dir/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -124,25 +181,37 @@ cat > "$staged_info" <<EOF
 </dict>
 </plist>
 EOF
-plutil -lint "$staged_info" >/dev/null
+plutil -lint "$staging_dir/Info.plist" >/dev/null
+mv -f "$staging_dir/Info.plist" "$staged_info"
+validate_bundle "$staged_bundle"
+
+# Directory exchange commits the complete bundle while preserving any copied assets.
+cc -x c -o "$staging_dir/deploy" - <<'EOF'
+#include <stdio.h>
+
+int main(int argc, char **argv) {
+    if (argc != 4) {
+        return 1;
+    }
+    unsigned int flags = argv[3][0] == '1' ? RENAME_SWAP : RENAME_EXCL;
+    if (renamex_np(argv[1], argv[2], flags) == -1) {
+        perror("Cannot deploy the staged bundle");
+        return 1;
+    }
+    return 0;
+}
+EOF
 
 validate_destination
 check_output_location
-if [ -d "$bundle" ]; then
-  "$project_dir/scripts/provision-llama-macos.sh" "$bundle/Contents/Resources" >/dev/null
-  validate_destination
-  check_output_location
-  mv -f "$staged_executable" "$bundle/Contents/MacOS/my-memory"
-  mv -f "$staged_info" "$bundle/Contents/Info.plist"
-else
-  "$project_dir/scripts/provision-llama-macos.sh" "$staged_bundle/Contents/Resources" >/dev/null
-  validate_destination
-  check_output_location
-  mv -n "$staged_bundle" .
-  if [ -d "$staged_bundle" ]; then
+replace=0
+if [ -n "$original_identity" ]; then
+  if [ ! -d "$bundle" ] || [ "$(stat -f '%d:%i' "$bundle")" != "$original_identity" ]; then
     printf 'The bundle destination changed during packaging: %s\n' "$bundle" >&2
     exit 1
   fi
+  replace=1
 fi
+"$staging_dir/deploy" "$staged_bundle" "$bundle" "$replace"
 
 printf '%s\n' "$dist/$bundle_name"

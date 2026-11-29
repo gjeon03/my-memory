@@ -1,5 +1,7 @@
 mod connections;
 mod evidence;
+mod mcp_connection;
+mod pinloom_import;
 mod records;
 mod search;
 mod semantic_search;
@@ -56,6 +58,8 @@ pub struct MemoryApp {
     from_search: bool,
     focus_search: bool,
     registration: connections::Registration,
+    pinloom_import: pinloom_import::ImportUi,
+    mcp_connection: mcp_connection::McpConnection,
 }
 
 impl MemoryApp {
@@ -91,6 +95,8 @@ impl MemoryApp {
             from_search: false,
             focus_search: false,
             registration: Default::default(),
+            pinloom_import: Default::default(),
+            mcp_connection: mcp_connection::McpConnection::new(data_dir),
         };
         app.request(Query::Catalog);
         Ok(app)
@@ -204,6 +210,12 @@ impl MemoryApp {
         self.request_coverage();
         self.search_scope_changed();
     }
+    fn refresh_archive_queries(&mut self) {
+        self.request(Query::Catalog);
+        self.refresh_transcript();
+        self.refresh_after_collection();
+    }
+
     fn listen(&mut self) {
         while let Ok(event) = self.runtime.events.try_recv() {
             match event {
@@ -211,13 +223,34 @@ impl MemoryApp {
                 Event::Collected(snapshot) => {
                     self.collecting = false;
                     self.snapshot = Some(snapshot);
-                    self.request(Query::Catalog);
-                    self.refresh_transcript();
-                    self.refresh_after_collection();
+                    self.refresh_archive_queries();
                 }
                 Event::Error(msg) => {
                     self.collecting = false;
                     self.error = Some(msg);
+                }
+                Event::PinloomInspected { token, result } => {
+                    self.pinloom_import.inspected(token, result);
+                }
+                Event::PinloomCancelled { token } => {
+                    self.pinloom_import.cancelled(token);
+                }
+                Event::PinloomProgress { token, report } => {
+                    self.pinloom_import.progress(token, report);
+                }
+                Event::PinloomFinished {
+                    token,
+                    report,
+                    imports,
+                } => {
+                    let changed = report.sessions_completed != 0;
+                    if self.pinloom_import.finished(token, report) && changed {
+                        if let (Some(snapshot), Some(imports)) = (&mut self.snapshot, imports) {
+                            snapshot.pinloom_imports = imports;
+                        }
+                        self.search.invalidate_evidence();
+                        self.refresh_archive_queries();
+                    }
                 }
                 Event::Answer {
                     generation,
