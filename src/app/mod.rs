@@ -1,6 +1,8 @@
 mod connections;
+mod evidence;
 mod records;
 mod search;
+mod semantic_search;
 mod theme;
 
 use anyhow::Result;
@@ -9,10 +11,16 @@ use my_memory::runtime::{
     Answer, Command, Event, Query, QueryKind, Runtime, SearchMatch, Snapshot,
 };
 use my_memory::{Message, Provider, Session, SessionFilter};
-use std::{collections::BTreeMap, path::Path};
+use semantic_search::SearchUi;
+use std::{collections::BTreeMap, ops::Range, path::Path};
 use theme::*;
 
 const PAGE: usize = 25;
+
+fn search_input_id() -> egui::Id {
+    egui::Id::unique("search_input")
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum View {
     Records,
@@ -21,6 +29,8 @@ enum View {
 }
 
 pub struct MemoryApp {
+    // Reap the model before joining the archive threads on shutdown.
+    search: SearchUi,
     runtime: Runtime,
     generations: BTreeMap<QueryKind, u64>,
     query_errors: BTreeMap<QueryKind, (u64, String)>,
@@ -36,6 +46,7 @@ pub struct MemoryApp {
     offset: usize,
     messages: Vec<Message>,
     target: Option<usize>,
+    target_range: Option<(String, Range<usize>)>,
     scroll_target: bool,
     text: String,
     hits: Vec<SearchMatch>,
@@ -51,8 +62,10 @@ impl MemoryApp {
     pub fn new(ctx: &Context, data_dir: &Path) -> Result<Self> {
         theme::install(ctx);
         let ctx = ctx.clone();
-        let runtime = Runtime::start(data_dir, move || ctx.request_repaint())?;
+        let repaint = ctx.clone();
+        let runtime = Runtime::start(data_dir, move || repaint.request_repaint())?;
         let mut app = Self {
+            search: SearchUi::new(&ctx, data_dir),
             runtime,
             generations: BTreeMap::new(),
             query_errors: BTreeMap::new(),
@@ -68,6 +81,7 @@ impl MemoryApp {
             offset: 0,
             messages: vec![],
             target: None,
+            target_range: None,
             scroll_target: false,
             text: String::new(),
             hits: vec![],
@@ -147,6 +161,7 @@ impl MemoryApp {
         self.session = Some(id);
         self.offset = target.unwrap_or_default() / PAGE * PAGE;
         self.target = target;
+        self.target_range = None;
         self.scroll_target = target.is_some();
         self.messages.clear();
         self.refresh_transcript();
@@ -184,11 +199,10 @@ impl MemoryApp {
     }
     fn filters_changed(&mut self) {
         self.list_page = 0;
-        self.hits.clear();
-        self.hit_index = 0;
-        self.hit_limit = PAGE;
         self.sync_selection(true);
-        self.refresh_search();
+        self.search.coverage = None;
+        self.request_coverage();
+        self.search_scope_changed();
     }
     fn listen(&mut self) {
         while let Ok(event) = self.runtime.events.try_recv() {
@@ -199,9 +213,7 @@ impl MemoryApp {
                     self.snapshot = Some(snapshot);
                     self.request(Query::Catalog);
                     self.refresh_transcript();
-                    if !self.text.is_empty() {
-                        self.refresh_search();
-                    }
+                    self.refresh_after_collection();
                 }
                 Event::Error(msg) => {
                     self.collecting = false;
@@ -247,6 +259,7 @@ impl MemoryApp {
                 Event::Answer { .. } => {}
             }
         }
+        self.listen_search();
     }
     fn status(&self) -> (&'static str, egui::Color32) {
         let Some(s) = &self.snapshot else {
@@ -269,7 +282,7 @@ impl MemoryApp {
     fn bar(&mut self, ui: &mut Ui, compact: bool) {
         let cmd_f = ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::F));
         if cmd_f {
-            self.view = View::Search;
+            self.change_view(View::Search);
             self.focus_search = true;
         }
         ui.horizontal_centered(|ui| {
@@ -277,7 +290,7 @@ impl MemoryApp {
             ui.add_space(8.);
             let edit = ui.add(
                 TextEdit::singleline(&mut self.text)
-                    .id_salt("search_input")
+                    .id(search_input_id())
                     .hint_text("기록에서 검색     ⌘F")
                     .desired_width(if compact { 170. } else { 285. })
                     .margin(egui::vec2(9., 6.)),
@@ -287,26 +300,23 @@ impl MemoryApp {
                 self.focus_search = false;
             }
             if edit.clicked() || edit.changed() {
-                self.view = View::Search;
+                self.change_view(View::Search);
             }
             if edit.changed() {
-                self.hit_index = 0;
-                self.hit_limit = PAGE;
-                self.hits.clear();
-                self.refresh_search();
+                self.search_scope_changed();
             }
             if compact {
                 if ui
                     .selectable_label(self.view == View::Records, "기록")
                     .clicked()
                 {
-                    self.view = View::Records;
+                    self.change_view(View::Records);
                 }
                 if ui
                     .selectable_label(self.view == View::Connections, "연결")
                     .clicked()
                 {
-                    self.view = View::Connections;
+                    self.change_view(View::Connections);
                 }
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -320,13 +330,13 @@ impl MemoryApp {
             .selectable_label(self.view == View::Records, "기록")
             .clicked()
         {
-            self.view = View::Records;
+            self.change_view(View::Records);
         }
         if ui
             .selectable_label(self.view == View::Connections, "연결")
             .clicked()
         {
-            self.view = View::Connections;
+            self.change_view(View::Connections);
         }
         ui.add_space(17.);
         ui.label(small("도구"));
@@ -337,7 +347,7 @@ impl MemoryApp {
             {
                 self.filter.provider = p;
                 if self.view == View::Connections {
-                    self.view = View::Records;
+                    self.change_view(View::Records);
                 }
                 self.filters_changed();
             }
@@ -431,6 +441,7 @@ impl eframe::App for MemoryApp {
                     .inner
             }
         }
+        self.tick_search(ui.ctx());
     }
 }
 

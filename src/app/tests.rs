@@ -258,3 +258,87 @@ fn authoritative_hit_catalog_failures_retries_and_narrow_conflicts() -> Result<(
     ensure!(app.messages[1].body == "retained marker");
     Ok(())
 }
+
+#[test]
+fn semantic_hit_scrolls_to_highlight_in_a_long_korean_code_tail() -> Result<()> {
+    use my_memory::semantic::SemanticHit;
+    use semantic_search::SearchMode;
+
+    let temp = tempfile::tempdir()?;
+    let data = temp.path().join("archive");
+    let root = temp.path().join("source");
+    fs::create_dir(&root)?;
+    let alias = "let 노을우체통 = \"끝쪽 청크\";";
+    let body = format!(
+        "{}\n```rust\n{}{alias}\n```\n마지막 발언",
+        "머리말의 앞쪽 기록에서 줄을 여러 번 감쌉니다. ".repeat(180),
+        "let 앞부분 = 1;\n".repeat(100),
+    );
+    let start = body.find(alias).unwrap();
+    let range = start..start + alias.len();
+    let record = serde_json::json!({"sessionId":"tail-fixture","type":"assistant","message":{"role":"assistant","content":body}});
+    fs::write(root.join("seed.jsonl"), format!("{record}\n"))?;
+    let mut archive = Archive::open(&data)?;
+    archive.add_source(Provider::Claude, &root)?;
+    drop(archive);
+    let ctx = Context::default();
+    let mut app = MemoryApp::new(&ctx, &data)?;
+    wait_for(&mut app, |a| a.messages.len() == 1)?;
+    let message_id = app.messages[0].id.clone();
+    app.search.mode = SearchMode::Semantic;
+    app.search.hits.push(SemanticHit {
+        session: app.catalog[0].clone(),
+        message_id: message_id.clone(),
+        sequence: 0,
+        role: "assistant".into(),
+        timestamp: None,
+        byte_range: range.clone(),
+        excerpt: alias.into(),
+        score: 0.95,
+    });
+    app.view = View::Search;
+    app.open_hit(0);
+    wait_for(&mut app, |a| a.messages.len() == 1)?;
+    ensure!(app.target_range == Some((message_id, range)));
+
+    let input = || egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(920., 640.),
+        )),
+        ..Default::default()
+    };
+    let mut seen = false;
+    for _ in 0..3 {
+        let mut output = ctx.run_ui(input(), |ui| app.records(ui, 920.));
+        output.textures_delta.clear();
+        seen |= output.shapes.iter().any(|shape| {
+            let egui::Shape::Text(text) = &shape.shape else {
+                return false;
+            };
+            let job = &text.galley.job;
+            let Some(section) = job.sections.iter().find(|section| {
+                section.format.background != egui::Color32::TRANSPARENT
+                    && &job.text[section.byte_range.start.0..section.byte_range.end.0] == alias
+            }) else {
+                return false;
+            };
+            let cursor = egui::text::CCursor {
+                index: egui::text::CharIndex(
+                    job.text[..section.byte_range.start.0].chars().count(),
+                ),
+                prefer_next_row: true,
+            };
+            let highlighted = text
+                .galley
+                .pos_from_cursor(cursor)
+                .translate(text.pos.to_vec2());
+            shape.clip_rect.contains_rect(highlighted)
+        });
+    }
+    ensure!(
+        seen,
+        "The exact highlighted tail range was outside the transcript viewport"
+    );
+    Ok(())
+}

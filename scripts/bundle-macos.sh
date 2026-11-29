@@ -13,14 +13,11 @@ if [ "${macos_version%%.*}" -lt 15 ]; then
 fi
 
 architecture=$(uname -m)
-case "$architecture" in
-  arm64) target=aarch64-apple-darwin ;;
-  x86_64) target=x86_64-apple-darwin ;;
-  *)
-    printf 'Unsupported macOS architecture: %s\n' "$architecture" >&2
-    exit 1
-    ;;
-esac
+if [ "$architecture" != arm64 ]; then
+  printf 'Packaging requires Apple Silicon (arm64), found %s.\n' "$architecture" >&2
+  exit 1
+fi
+target=aarch64-apple-darwin
 
 cd "$(dirname "$0")/.."
 project_dir=$(pwd -P)
@@ -30,7 +27,7 @@ bundle_id=local.mymemory.app
 
 validate_destination() {
   destination="$dist/$bundle_name"
-  for directory in "$dist" "$destination" "$destination/Contents" "$destination/Contents/MacOS"; do
+  for directory in "$dist" "$destination" "$destination/Contents" "$destination/Contents/MacOS" "$destination/Contents/Resources"; do
     if [ -L "$directory" ] || { [ -e "$directory" ] && [ ! -d "$directory" ]; }; then
       printf 'Not a regular directory: %s\n' "$directory" >&2
       exit 1
@@ -92,9 +89,7 @@ staged_info="$staged_bundle/Contents/Info.plist"
 staged_executable="$staged_bundle/Contents/MacOS/my-memory"
 
 cleanup() {
-  rm -f "$staged_info" "$staged_executable"
-  rmdir "$staged_bundle/Contents/MacOS" "$staged_bundle/Contents" "$staged_bundle" 2>/dev/null || :
-  rmdir "$staging_dir"
+  rm -rf "$staging_dir"
 }
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
@@ -134,10 +129,20 @@ plutil -lint "$staged_info" >/dev/null
 validate_destination
 check_output_location
 if [ -d "$bundle" ]; then
+  "$project_dir/scripts/provision-llama-macos.sh" "$bundle/Contents/Resources" >/dev/null
+  validate_destination
+  check_output_location
   mv -f "$staged_executable" "$bundle/Contents/MacOS/my-memory"
   mv -f "$staged_info" "$bundle/Contents/Info.plist"
 else
-  mv "$staged_bundle" "$bundle"
+  "$project_dir/scripts/provision-llama-macos.sh" "$staged_bundle/Contents/Resources" >/dev/null
+  validate_destination
+  check_output_location
+  mv -n "$staged_bundle" .
+  if [ -d "$staged_bundle" ]; then
+    printf 'The bundle destination changed during packaging: %s\n' "$bundle" >&2
+    exit 1
+  fi
 fi
 
 printf '%s\n' "$dist/$bundle_name"
