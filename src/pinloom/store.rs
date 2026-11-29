@@ -5,7 +5,7 @@ use super::format::{Project, Session};
 use super::{ImportPreview, ImportRecord, ImportReport, PinloomImport};
 use crate::Archive;
 use crate::adapters::{Entry, Transcript};
-use crate::ingest::persist_session;
+use crate::ingest::{SessionOrigin, message_id, persist_session};
 use crate::query::count;
 
 impl Archive {
@@ -122,7 +122,7 @@ fn store_session(
             })
             .collect(),
     };
-    let (session_id, added) = persist_session(tx, provider, &parsed, None)?;
+    let (session_id, added) = persist_session(tx, provider, SessionOrigin::Pinloom, &parsed, None)?;
     let session_id = session_id.context("missing archived Pinloom session ID")?;
     tx.execute(
         "INSERT INTO import_batch(sha256,exported_at,imported_at)
@@ -150,7 +150,7 @@ fn store_session(
     for (sequence, message) in session.messages.iter().enumerate() {
         insert.execute(params![
             preview.sha256,
-            format!("{session_id}:{sequence}"),
+            message_id(&session_id, sequence),
             message.id,
             message.source_message_id,
             message.pinned,

@@ -558,36 +558,70 @@ fn cli_requires_explicit_apply_and_inspection_never_creates_a_destination() -> R
 }
 
 #[test]
-fn pinloom_and_native_sessions_keep_separate_identities() -> Result<()> {
+fn native_session_id_colliding_with_later_pinloom_import_stays_separate() -> Result<()> {
+    assert_colliding_session_namespaces(false)
+}
+
+#[test]
+fn pinloom_session_id_colliding_with_later_native_collection_stays_separate() -> Result<()> {
+    assert_colliding_session_namespaces(true)
+}
+
+fn assert_colliding_session_namespaces(import_first: bool) -> Result<()> {
     let temp = tempfile::tempdir()?;
     let source = temp.path().join("source");
     fs::create_dir(&source)?;
     let native = json!({
-        "type": "user", "sessionId": "s1", "timestamp": DATE,
-        "message": {"role": "user", "content": FIRST}
+        "type": "user", "sessionId": "pinloom:s1", "timestamp": DATE,
+        "cwd": "/synthetic/native", "message": {"role": "user", "content": FIRST}
     });
-    fs::write(source.join("native.jsonl"), format!("{native}\n"))?;
+    let title = json!({"type":"custom-title","customTitle":"Native title"});
+    fs::write(source.join("native.jsonl"), format!("{title}\n{native}\n"))?;
 
-    let mut archive = Archive::open(&temp.path().join("archive"))?;
-    let source_id = archive.add_source(Provider::Claude, &source)?;
-    assert_eq!(archive.collect(source_id, true)?.messages_added, 1);
     let path = temp.path().join("export.json");
     write_export(&path, &mixed_export())?;
     let input = PinloomImport::read(&path)?;
-    assert_eq!(archive.import_pinloom(&input, |_| true)?.messages_added, 3);
+    let mut archive = Archive::open(&temp.path().join("archive"))?;
+    let source_id = archive.add_source(Provider::Claude, &source)?;
+    if import_first {
+        assert_eq!(archive.import_pinloom(&input, |_| true)?.messages_added, 3);
+        assert_eq!(archive.collect(source_id, true)?.messages_added, 1);
+    } else {
+        assert_eq!(archive.collect(source_id, true)?.messages_added, 1);
+        assert_eq!(archive.import_pinloom(&input, |_| true)?.messages_added, 3);
+    }
 
     let sessions = archive.sessions(&SessionFilter::default())?;
     assert_eq!(sessions.len(), 3);
-    let native = sessions.iter().find(|s| s.native_id == "s1").unwrap();
-    let imported = sessions
+    let matching = sessions
         .iter()
-        .find(|s| s.native_id == "pinloom:s1")
-        .unwrap();
+        .filter(|s| s.native_id == "pinloom:s1")
+        .collect::<Vec<_>>();
+    assert_eq!(matching.len(), 2);
+    assert!(matching.iter().all(|s| !s.conflict));
+    let native = matching.iter().find(|s| s.message_count == 1).unwrap();
+    let imported = matching.iter().find(|s| s.message_count == 2).unwrap();
+    assert_eq!(
+        native.id,
+        format!("claude-{:x}", Sha256::digest(b"pinloom:s1"))
+    );
     assert_ne!(native.id, imported.id);
-    assert_eq!(native.message_count, 1);
-    assert_eq!(imported.message_count, 2);
+    assert_eq!(native.title, "Native title");
+    assert_eq!(native.project.as_deref(), Some("/synthetic/native"));
+    let native_messages = archive.messages(&native.id, 0, 10)?;
+    assert_eq!(native_messages.len(), 1);
+    assert_eq!(native_messages[0].body, FIRST);
+    assert_eq!(imported.title, "Synthetic conversation");
+    assert_eq!(imported.project.as_deref(), Some("/synthetic/project"));
+    let imported_messages = archive.messages(&imported.id, 0, 10)?;
+    assert_eq!(imported_messages.len(), 2);
+    assert!(imported_messages.iter().all(|m| m.body == FIRST));
     assert_eq!(archive.sources()?[0].session_count, 1);
     assert_eq!(archive.collect(source_id, true)?.messages_added, 0);
+    assert_eq!(archive.import_pinloom(&input, |_| true)?.messages_added, 0);
+    let hits = archive.search("정확하게", &SessionFilter::default(), 10)?;
+    assert_eq!(hits.len(), 3);
+    assert!(hits.iter().all(|hit| !hit.session.conflict));
     Ok(())
 }
 
