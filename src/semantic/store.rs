@@ -1,6 +1,7 @@
 use std::cmp::{Ordering, Reverse};
 use std::collections::BinaryHeap;
-use std::fs::File;
+use std::fs::{self, File, Metadata};
+use std::io::ErrorKind;
 use std::ops::Range;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
@@ -20,6 +21,7 @@ use super::{MODEL_SHA256, SemanticDocument, SemanticHit, chunks};
 
 const APPLICATION_ID: i64 = i32::from_be_bytes(*b"MMSE") as i64;
 const SCHEMA_VERSION: i64 = 1;
+const DATABASE_NAME: &str = "semantic.sqlite3";
 
 #[derive(Debug)]
 pub struct SemanticCancelled;
@@ -53,7 +55,9 @@ pub struct SemanticIndex {
 impl SemanticIndex {
     pub fn open(data_dir: &Path) -> Result<Self> {
         create_data_dir(data_dir)?;
-        let path = data_dir.canonicalize()?.join("semantic.sqlite3");
+        let data_dir = data_dir.canonicalize()?;
+        check_private_sidecars(&data_dir)?;
+        let path = data_dir.join(DATABASE_NAME);
         let file = File::options()
             .read(true)
             .write(true)
@@ -63,12 +67,7 @@ impl SemanticIndex {
             .custom_flags(OFlags::NOFOLLOW.bits() as i32)
             .open(&path)
             .context("cannot open semantic index file")?;
-        let metadata = file.metadata()?;
-        ensure!(metadata.is_file(), "semantic index must be a regular file");
-        ensure!(
-            metadata.permissions().mode() & 0o077 == 0,
-            "semantic index must be private to its owner"
-        );
+        check_private_file(&file.metadata()?, DATABASE_NAME)?;
         drop(file);
 
         let mut db = Connection::open_with_flags(
@@ -276,6 +275,28 @@ impl SemanticIndex {
         }
         check_cancelled(cancelled)
     }
+}
+
+fn check_private_sidecars(data_dir: &Path) -> Result<()> {
+    // SQLite inherits the main file's permissions for new sidecars and reuses existing ones.
+    for suffix in ["wal", "shm", "journal"] {
+        let name = format!("{DATABASE_NAME}-{suffix}");
+        match fs::symlink_metadata(data_dir.join(&name)) {
+            Ok(metadata) => check_private_file(&metadata, &name)?,
+            Err(error) if error.kind() == ErrorKind::NotFound => (),
+            Err(error) => return Err(error).with_context(|| format!("cannot inspect {name}")),
+        }
+    }
+    Ok(())
+}
+
+fn check_private_file(metadata: &Metadata, name: &str) -> Result<()> {
+    ensure!(metadata.is_file(), "{name} must be a regular file");
+    ensure!(
+        metadata.permissions().mode() & 0o077 == 0,
+        "{name} must be private to its owner"
+    );
+    Ok(())
 }
 
 fn check_cancelled(cancelled: &mut impl FnMut() -> bool) -> Result<()> {

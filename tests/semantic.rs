@@ -1,7 +1,7 @@
 mod support;
 
 use std::fs::{self, File};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt, symlink};
 
 use anyhow::Result;
 use my_memory::semantic::{
@@ -436,5 +436,48 @@ fn refuses_unknown_or_newer_databases_and_uses_private_files() -> Result<()> {
     let before = fs::read(&path)?;
     assert!(SemanticIndex::open(&other).is_err());
     assert_eq!(fs::read(&path)?, before);
+    Ok(())
+}
+
+#[test]
+fn first_write_creates_private_sidecars_and_reopen_rejects_public_ones() -> Result<()> {
+    let fixture = collect_claude(&["first synthetic message", "second synthetic message"])?;
+    fs::set_permissions(&fixture.data, fs::Permissions::from_mode(0o755))?;
+    let docs = documents(&fixture.archive)?;
+    let mut index = SemanticIndex::open(&fixture.data)?;
+    assert!(index.replace_message(&docs[0], &[vector(1.0, 0.0)], || false)?);
+
+    for name in ["semantic.sqlite3-wal", "semantic.sqlite3-shm"] {
+        let sidecar = fixture.data.join(name);
+        assert_eq!(fs::metadata(&sidecar)?.permissions().mode() & 0o777, 0o600);
+        // Keep the first connection open so SQLite leaves the live sidecars in place.
+        fs::set_permissions(&sidecar, fs::Permissions::from_mode(0o644))?;
+        assert!(
+            SemanticIndex::open(&fixture.data).is_err(),
+            "accepted public {name}"
+        );
+        assert_eq!(fs::metadata(&sidecar)?.permissions().mode() & 0o777, 0o644);
+        fs::set_permissions(&sidecar, fs::Permissions::from_mode(0o600))?;
+    }
+
+    let mut reopened = SemanticIndex::open(&fixture.data)?;
+    assert!(reopened.is_current(&docs[0])?);
+    assert!(reopened.replace_message(&docs[1], &[vector(0.0, 1.0)], || false)?);
+    Ok(())
+}
+
+#[test]
+fn refuses_nonregular_and_symlinked_sidecars_before_opening_sqlite() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let data = temp.path();
+    drop(SemanticIndex::open(data)?);
+    let journal = data.join("semantic.sqlite3-journal");
+    fs::create_dir(&journal)?;
+    assert!(SemanticIndex::open(data).is_err());
+    assert!(journal.is_dir());
+    fs::remove_dir(&journal)?;
+    symlink(data.join("missing-target"), &journal)?;
+    assert!(SemanticIndex::open(data).is_err());
+    assert!(journal.symlink_metadata()?.is_symlink());
     Ok(())
 }
