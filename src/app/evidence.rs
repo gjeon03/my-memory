@@ -24,7 +24,11 @@ enum Verdict {
         query: String,
         candidates: Vec<EvidenceCandidate>,
     },
-    Outcome(Result<EvidenceResult, SearchError>),
+    Complete(EvidenceResult),
+    Failed {
+        error: SearchError,
+        candidates: Vec<EvidenceCandidate>,
+    },
 }
 
 pub(super) struct EvidenceUi {
@@ -67,6 +71,29 @@ impl EvidenceUi {
         self.selected = None;
     }
 
+    pub(super) fn begin(
+        &mut self,
+        model: EvidenceModel,
+        query: String,
+        candidates: Vec<EvidenceCandidate>,
+    ) {
+        self.verdict = Verdict::Pending {
+            model,
+            query,
+            candidates,
+        };
+    }
+
+    pub(super) fn candidates(&self) -> Option<&[EvidenceCandidate]> {
+        match &self.verdict {
+            Verdict::Empty => None,
+            Verdict::Pending { candidates, .. } | Verdict::Failed { candidates, .. } => {
+                Some(candidates)
+            }
+            Verdict::Complete(result) => Some(&result.candidates),
+        }
+    }
+
     pub(super) fn receive(&mut self, result: EvidenceResult) {
         if let Verdict::Pending {
             model,
@@ -83,14 +110,19 @@ impl EvidenceUi {
                 .zip(candidates)
                 .all(|(judgment, candidate)| judgment.id == candidate.id())
         {
-            self.verdict = Verdict::Outcome(Ok(result));
+            self.verdict = Verdict::Complete(result);
         } else {
             self.fail(SearchError::CloudResponse);
         }
     }
 
     pub(super) fn fail(&mut self, error: SearchError) {
-        self.verdict = Verdict::Outcome(Err(error));
+        let candidates = match std::mem::take(&mut self.verdict) {
+            Verdict::Pending { candidates, .. } | Verdict::Failed { candidates, .. } => candidates,
+            Verdict::Complete(result) => result.candidates,
+            Verdict::Empty => Vec::new(),
+        };
+        self.verdict = Verdict::Failed { error, candidates };
     }
 
     fn save_path(&mut self, path: Option<PathBuf>) {
@@ -116,6 +148,37 @@ impl EvidenceUi {
 }
 
 impl MemoryApp {
+    pub(super) fn evidence_selection(&self) -> BTreeSet<String> {
+        self.search
+            .evidence
+            .selection(self.result_rows().map(|row| row.message_id().to_owned()))
+    }
+
+    pub(super) fn evidence_candidates(
+        &self,
+        selection: &BTreeSet<String>,
+    ) -> Vec<EvidenceCandidate> {
+        self.result_rows()
+            .filter(|row| selection.contains(row.message_id()))
+            .map(ResultRow::candidate)
+            .collect()
+    }
+
+    pub(super) fn reconcile_evidence_candidates(&mut self) {
+        let Some(previous) = self.search.evidence.candidates() else {
+            return;
+        };
+        let current = self.evidence_candidates(&self.evidence_selection());
+        if previous.len() != current.len()
+            || !previous
+                .iter()
+                .zip(current)
+                .all(|(old, new)| old.has_same_transmitted_content(&new))
+        {
+            self.search.invalidate_evidence();
+        }
+    }
+
     pub(super) fn evidence_controls(&mut self, ui: &mut Ui, selection: &BTreeSet<String>) {
         let busy = self.search.active(JobKind::Evidence);
         let available = self.search.available();
@@ -139,7 +202,7 @@ impl MemoryApp {
 
         let count = selection.len();
         ui.label(small(format!(
-            "선택한 결과 {count}개 (최대 {MAX_EVIDENCE_CANDIDATES}개). 검색어와 각 발췌(최대 {MAX_EVIDENCE_EXCERPT_CHARS}자), 도구·역할·날짜·프로젝트가 Google로 전송됩니다."
+            "선택한 결과 {count}개 (최대 {MAX_EVIDENCE_CANDIDATES}개). Google에 검색어와 각 후보의 발췌(최대 {MAX_EVIDENCE_EXCERPT_CHARS}자), 도구·역할·날짜·프로젝트 경로·발언 ID에서 만든 후보 해시를 보냅니다."
         )));
         ui.horizontal_wrapped(|ui| {
             ui.label(small(
@@ -225,51 +288,50 @@ impl MemoryApp {
                 }
             }
         });
-        if let Verdict::Outcome(result) = &evidence.verdict {
-            match result {
-                Err(error) => {
-                    ui.colored_label(
-                        if *error == SearchError::Cancelled {
-                            MUTED
-                        } else {
-                            RED
-                        },
-                        error_text(*error),
-                    );
-                }
-                Ok(result) => {
-                    ui.label(small(format!(
-                        "AI 해석 · {} · 후보 {}개 · {}",
-                        model_label(result.model),
-                        result.candidates.len(),
-                        if result.answerable {
-                            format!("근거 있음 · {}", relation(result.kind))
-                        } else {
-                            "근거 부족".to_owned()
-                        },
-                    )));
-                    ui.horizontal_wrapped(|ui| {
-                        for (index, (candidate, judgment)) in
-                            result.candidates.iter().zip(&result.judgments).enumerate()
-                        {
-                            ui.push_id(index, |ui| {
-                                if ui
-                                    .small_button(format!(
-                                        "원문 {} · {} · {:.1}/3",
-                                        index + 1,
-                                        relation(judgment.kind),
-                                        judgment.score
-                                    ))
-                                    .on_hover_text(&candidate.excerpt)
-                                    .clicked()
-                                {
-                                    open = Some(candidate.clone());
-                                }
-                            });
-                        }
-                    });
-                }
+        match &evidence.verdict {
+            Verdict::Failed { error, .. } => {
+                ui.colored_label(
+                    if *error == SearchError::Cancelled {
+                        MUTED
+                    } else {
+                        RED
+                    },
+                    error_text(*error),
+                );
             }
+            Verdict::Complete(result) => {
+                ui.label(small(format!(
+                    "AI 해석 · {} · 후보 {}개 · {}",
+                    model_label(result.model),
+                    result.candidates.len(),
+                    if result.answerable {
+                        format!("근거 있음 · {}", relation(result.kind))
+                    } else {
+                        "근거 부족".to_owned()
+                    },
+                )));
+                ui.horizontal_wrapped(|ui| {
+                    for (index, (candidate, judgment)) in
+                        result.candidates.iter().zip(&result.judgments).enumerate()
+                    {
+                        ui.push_id(index, |ui| {
+                            if ui
+                                .small_button(format!(
+                                    "원문 {} · {} · {:.1}/3",
+                                    index + 1,
+                                    relation(judgment.kind),
+                                    judgment.score
+                                ))
+                                .on_hover_text(&candidate.excerpt)
+                                .clicked()
+                            {
+                                open = Some(candidate.clone());
+                            }
+                        });
+                    }
+                });
+            }
+            _ => {}
         }
         if let Some(candidate) = open {
             self.open_source(
@@ -291,29 +353,21 @@ impl MemoryApp {
         if self.search.active(JobKind::Evidence) {
             return;
         }
-        let candidates: Vec<_> = self
-            .result_rows()
-            .filter(|row| selection.contains(row.message_id()))
-            .map(ResultRow::candidate)
-            .collect();
+        let candidates = self.evidence_candidates(selection);
         if candidates.is_empty() || candidates.len() > MAX_EVIDENCE_CANDIDATES {
             return;
         }
         let model = self.search.evidence.model;
         let query = self.text.trim().to_owned();
         let credential_file = self.search.evidence.credential_file.clone();
-        if self.search.submit(Command::Evidence(EvidenceRequest {
+        let submitted = self.search.submit(Command::Evidence(EvidenceRequest {
             model,
             query: query.clone(),
             candidates: candidates.clone(),
             credential_file,
-        })) {
-            self.search.evidence.verdict = Verdict::Pending {
-                model,
-                query,
-                candidates,
-            };
-        } else {
+        }));
+        self.search.evidence.begin(model, query, candidates);
+        if !submitted {
             self.search.evidence.fail(SearchError::CloudTransport);
         }
     }

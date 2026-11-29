@@ -439,22 +439,34 @@ impl MemoryApp {
         if let Some(Err(error)) = self.search.search_result {
             ui.colored_label(RED, error_text(error));
         }
-        if self.search.results_need_refresh || !matches!(self.search.search_result, Some(Ok(_))) {
-            if self.search.results_need_refresh {
-                ui.label(small("최신 색인을 반영하려면 다시 검색하세요."));
-            }
-            if ui.button("다시 검색").clicked() {
-                self.refresh_semantic_search();
-            }
+        let coverage = if self.search.coverage_current {
+            self.search.coverage.and_then(Result::ok)
+        } else {
+            None
+        };
+        let newly_indexed = self
+            .search
+            .search_result
+            .is_some_and(|result| result.is_ok_and(|status| status.indexed_chunks == 0))
+            && coverage.is_some_and(|status| status.indexed_chunks > 0);
+        if newly_indexed {
+            ui.label(small("새로 색인된 발언이 있습니다. 다시 검색하세요."));
+        } else if self.search.results_need_refresh {
+            ui.label(small("최신 색인을 반영하려면 다시 검색하세요."));
+        }
+        if (newly_indexed
+            || self.search.results_need_refresh
+            || !matches!(self.search.search_result, Some(Ok(_))))
+            && ui.button("다시 검색").clicked()
+        {
+            self.refresh_semantic_search();
         }
         let Some(Ok(status)) = self.search.search_result else {
             return false;
         };
-        if status.indexed_chunks == 0 {
-            let current = self.search.coverage.and_then(Result::ok).unwrap_or(status);
-            let text = if current.indexed_chunks > 0 {
-                "새로 색인된 발언이 있습니다. 다시 검색하세요."
-            } else if current.total_messages == 0 {
+        if status.indexed_chunks == 0 && !newly_indexed {
+            let current = coverage.unwrap_or(status);
+            let text = if current.total_messages == 0 {
                 "선택한 범위에 보관된 발언이 없습니다. 필터 또는 연결을 확인하세요."
             } else if current.pending_messages() == 0 {
                 "선택한 범위에 검색할 본문이 없습니다."
@@ -462,9 +474,8 @@ impl MemoryApp {
                 "선택한 범위에 색인된 발언이 없습니다. 모델 준비와 색인 업데이트 후 다시 검색하세요."
             };
             ui.label(text);
-            return false;
         }
-        true
+        status.indexed_chunks > 0
     }
 }
 
@@ -518,7 +529,151 @@ pub(super) fn error_text(error: SearchError) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use my_memory::Provider;
+    use crate::app::tests::{rendered_labels, wait_for};
+    use my_memory::{
+        Archive, Provider, runtime,
+        search_service::{EvidenceJudgment, EvidenceKind, EvidenceResult, MAX_EVIDENCE_CANDIDATES},
+    };
+
+    fn evidence_refresh_after_collection(completed: bool) -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let data = temp.path().join("archive");
+        let source = temp.path().join("source");
+        std::fs::create_dir(&source)?;
+        let add = |index: usize| -> anyhow::Result<()> {
+            let row = serde_json::json!({
+                "sessionId": format!("evidence-synthetic-{index}"),
+                "type": "user",
+                "message": {"role": "user", "content": format!("needle candidate {index}")},
+                "timestamp": format!("2026-11-30T00:00:{index:02}Z"),
+                "cwd": "/synthetic/project",
+            });
+            std::fs::write(source.join(format!("{index}.jsonl")), format!("{row}\n"))?;
+            Ok(())
+        };
+        for index in 0..MAX_EVIDENCE_CANDIDATES {
+            add(index)?;
+        }
+        let mut archive = Archive::open(&data)?;
+        archive.add_source(Provider::Claude, &source)?;
+        drop(archive);
+
+        let ctx = Context::default();
+        let mut app = MemoryApp::new(&ctx, &data)?;
+        app.change_view(View::Search);
+        app.text = "needle".into();
+        app.refresh_search();
+        wait_for(&mut app, |a| {
+            a.hits.len() == MAX_EVIDENCE_CANDIDATES && !a.search_busy
+        })?;
+
+        let candidates = app.evidence_candidates(&app.evidence_selection());
+        let generation = 10_000;
+        let make_response = || {
+            let judgments = candidates
+                .iter()
+                .map(|candidate| EvidenceJudgment {
+                    id: candidate.id().into(),
+                    score: 3.,
+                    kind: EvidenceKind::Decision,
+                })
+                .collect();
+            Event::Finished {
+                generation,
+                kind: JobKind::Evidence,
+                result: Ok(Answer::Evidence(EvidenceResult {
+                    model: Default::default(),
+                    query: "needle".into(),
+                    candidates: candidates.clone(),
+                    judgments,
+                    answerable: true,
+                    kind: EvidenceKind::Decision,
+                })),
+            }
+        };
+        app.search.jobs[JobKind::Evidence as usize] = Some(generation);
+        app.search
+            .evidence
+            .begin(Default::default(), app.text.clone(), candidates.clone());
+        if completed {
+            app.handle_search_event(make_response());
+        }
+        app.refresh_search();
+        wait_for(&mut app, |a| !a.search_busy)?;
+        assert_eq!(
+            app.search.evidence.candidates(),
+            Some(candidates.as_slice())
+        );
+        assert_eq!(app.search.active(JobKind::Evidence), !completed);
+
+        add(MAX_EVIDENCE_CANDIDATES)?;
+        app.command(runtime::Command::Rescan);
+        wait_for(&mut app, |a| {
+            a.hits.len() == MAX_EVIDENCE_CANDIDATES + 1 && !a.search_busy
+        })?;
+        let current = app.evidence_candidates(&app.evidence_selection());
+        assert_eq!(current.len(), candidates.len());
+        assert!(
+            current[0]
+                .excerpt
+                .contains(&format!("needle candidate {MAX_EVIDENCE_CANDIDATES}"))
+        );
+        assert_ne!(current[0].id(), candidates[0].id());
+        assert!(!app.search.active(JobKind::Evidence));
+        assert!(app.search.evidence.candidates().is_none());
+
+        app.handle_search_event(make_response());
+        assert!(app.search.evidence.candidates().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn collection_invalidates_pending_evidence_and_rejects_a_late_response() -> anyhow::Result<()> {
+        evidence_refresh_after_collection(false)
+    }
+
+    #[test]
+    fn collection_invalidates_completed_evidence_when_the_candidates_change() -> anyhow::Result<()>
+    {
+        evidence_refresh_after_collection(true)
+    }
+
+    #[test]
+    fn positive_coverage_after_empty_query_offers_retry_without_starting_search()
+    -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let ctx = Context::default();
+        let mut app = MemoryApp::new(&ctx, temp.path())?;
+        app.change_view(View::Search);
+        app.change_search_mode(SearchMode::Semantic);
+        app.text = "새로 색인된 기록".into();
+        app.search.search_result = Some(Ok(SemanticStatus {
+            total_messages: 1,
+            indexed_messages: 0,
+            indexed_chunks: 0,
+        }));
+        assert!(
+            !rendered_labels(&ctx, &mut app)
+                .iter()
+                .any(|label| label == "다시 검색")
+        );
+        app.handle_search_event(Event::Finished {
+            generation: app.search.jobs[JobKind::Status as usize].unwrap(),
+            kind: JobKind::Status,
+            result: Ok(Answer::Status(SemanticStatus {
+                total_messages: 1,
+                indexed_messages: 1,
+                indexed_chunks: 1,
+            })),
+        });
+        assert!(
+            rendered_labels(&ctx, &mut app)
+                .iter()
+                .any(|label| label == "다시 검색")
+        );
+        assert!(!app.search.search_pending());
+        Ok(())
+    }
 
     #[test]
     fn collection_keeps_semantic_results_and_queues_only_coverage() -> anyhow::Result<()> {

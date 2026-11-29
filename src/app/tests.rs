@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, ensure};
 use my_memory::Archive;
 
-fn wait_for(app: &mut MemoryApp, ready: impl Fn(&MemoryApp) -> bool) -> Result<()> {
+pub(super) fn wait_for(app: &mut MemoryApp, ready: impl Fn(&MemoryApp) -> bool) -> Result<()> {
     let end = Instant::now() + Duration::from_secs(5);
     loop {
         app.listen();
@@ -132,7 +132,7 @@ fn catalog_refresh_preserves_browsing_and_narrow_search_shows_both_results() -> 
     Ok(())
 }
 
-fn rendered_labels(ctx: &Context, app: &mut MemoryApp) -> Vec<String> {
+pub(super) fn rendered_labels(ctx: &Context, app: &mut MemoryApp) -> Vec<String> {
     let input = egui::RawInput {
         screen_rect: Some(egui::Rect::from_min_size(
             egui::Pos2::ZERO,

@@ -246,6 +246,7 @@ impl MemoryApp {
                                 self.hit_index = position;
                             }
                             self.hits = rows;
+                            self.reconcile_evidence_candidates();
                             self.hit_index = self
                                 .hit_index
                                 .min(self.hits.len().min(self.hit_limit).saturating_sub(1));

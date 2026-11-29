@@ -293,10 +293,7 @@ impl MemoryApp {
             return;
         }
 
-        let mut selected = self
-            .search
-            .evidence
-            .selection(self.result_rows().map(|row| row.message_id().to_owned()));
+        let mut selected = self.evidence_selection();
         let view = self.view;
         self.evidence_controls(ui, &selected);
         if self.view != view {

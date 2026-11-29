@@ -11,14 +11,14 @@ use std::{
 
 use reqwest::{Client, header::HeaderValue};
 use serde::{
-    Deserialize, Deserializer,
+    Deserialize, Deserializer, Serialize,
     de::{MapAccess, Visitor},
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::{
-    Session,
+    Provider, Session,
     runtime::SearchMatch,
     semantic::{MAX_CHUNK_BYTES, SemanticHit},
 };
@@ -99,9 +99,38 @@ pub struct EvidenceCandidate {
     pub excerpt: String,
 }
 
+#[derive(PartialEq, Eq, Serialize)]
+struct TransmittedCandidate<'a> {
+    id: &'a str,
+    provider: Provider,
+    project: Option<&'a str>,
+    role: &'a str,
+    date: Option<&'a str>,
+    text: &'a str,
+}
+
 impl EvidenceCandidate {
     pub fn id(&self) -> &str {
         &self.id
+    }
+
+    pub fn has_same_transmitted_content(&self, other: &Self) -> bool {
+        self.transmitted() == other.transmitted()
+    }
+
+    fn transmitted(&self) -> TransmittedCandidate<'_> {
+        TransmittedCandidate {
+            id: self.id(),
+            provider: self.session.provider,
+            project: self
+                .session
+                .project
+                .as_deref()
+                .map(|value| bounded(value, 512)),
+            role: bounded(&self.role, 128),
+            date: self.timestamp.as_deref().map(|value| bounded(value, 128)),
+            text: &self.excerpt,
+        }
     }
 
     fn snapshot(
@@ -263,16 +292,7 @@ fn request_payload(request: &EvidenceRequest, ids: &[&str]) -> Value {
     let documents: Vec<_> = request
         .candidates
         .iter()
-        .map(|candidate| {
-            json!({
-                "id": candidate.id(),
-                "provider": candidate.session.provider,
-                "project": candidate.session.project.as_deref().map(|value| bounded(value, 512)),
-                "role": bounded(&candidate.role, 128),
-                "date": candidate.timestamp.as_deref().map(|value| bounded(value, 128)),
-                "text": candidate.excerpt,
-            })
-        })
+        .map(EvidenceCandidate::transmitted)
         .collect();
     let input = json!({ "query": request.query, "documents": documents }).to_string();
     match request.model {

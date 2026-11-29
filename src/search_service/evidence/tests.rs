@@ -43,6 +43,22 @@ fn request(model: EvidenceModel) -> EvidenceRequest {
     }
 }
 
+#[test]
+fn transmitted_candidate_comparison_uses_encoded_fields_and_limits() {
+    let mut original = request(EvidenceModel::Decision).candidates.remove(0);
+    original.session.project = Some(format!("{}a", "한".repeat(512)));
+    let mut changed = original.clone();
+    changed.session.title = "Extended session metadata".into();
+    changed.session.message_count += 1;
+    changed.session.project = Some(format!("{}b", "한".repeat(512)));
+    assert!(original.has_same_transmitted_content(&changed));
+    changed.session.project = Some(format!("{}b", "한".repeat(511)));
+    assert!(!original.has_same_transmitted_content(&changed));
+    changed.session.project = original.session.project.clone();
+    changed.excerpt.push('a');
+    assert!(!original.has_same_transmitted_content(&changed));
+}
+
 fn decisions() -> Value {
     json!({ "answers": {
         "answerable": { "type": "noul", "confidence": 0.82, "noul": 0.1 },
