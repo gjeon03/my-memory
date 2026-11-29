@@ -1,7 +1,8 @@
 use anyhow::Result;
-use rusqlite::{Row, params};
+use rusqlite::{OptionalExtension, Row, params};
 use std::{io, path::PathBuf};
 
+use crate::semantic::{SemanticBatch, SemanticCursor, SemanticDocument};
 use crate::{Archive, Message, Provider, SearchHit, Session, SessionFilter, Source};
 
 pub(crate) fn count(row: &Row<'_>, index: usize) -> rusqlite::Result<usize> {
@@ -53,6 +54,70 @@ fn message(row: &Row<'_>, i: usize) -> rusqlite::Result<Message> {
 }
 
 impl Archive {
+    /// Page through append-only archive messages in row insertion order.
+    /// A cursor belongs to the same archive and filter for the current scan.
+    pub fn semantic_batch(
+        &self,
+        filter: &SessionFilter,
+        after: Option<SemanticCursor>,
+        limit: usize,
+    ) -> Result<SemanticBatch> {
+        let mut stmt = self.db.prepare_cached(&format!(
+            "SELECT {SESSION_COLUMNS},{MESSAGE_COLUMNS},m.rowid
+             FROM message m JOIN session s ON s.id=m.session_id
+             WHERE {FILTER} AND m.rowid>?4 ORDER BY m.rowid LIMIT ?5"
+        ))?;
+        let mut rows = stmt.query(params![
+            filter.provider.map(Provider::as_str),
+            filter.project,
+            filter.title,
+            after.map_or(0, |cursor| cursor.0),
+            i64::try_from(limit)?,
+        ])?;
+        let mut batch = SemanticBatch::default();
+        while let Some(row) = rows.next()? {
+            batch.documents.push(semantic_document(row)?);
+            batch.next_cursor = Some(SemanticCursor(row.get(16)?));
+        }
+        Ok(batch)
+    }
+
+    pub fn semantic_message_count(&self, filter: &SessionFilter) -> Result<usize> {
+        let mut stmt = self.db.prepare_cached(&format!(
+            "SELECT COUNT(*) FROM message m JOIN session s ON s.id=m.session_id WHERE {FILTER}"
+        ))?;
+        Ok(stmt.query_row(
+            params![
+                filter.provider.map(Provider::as_str),
+                filter.project,
+                filter.title
+            ],
+            |row| count(row, 0),
+        )?)
+    }
+
+    pub(crate) fn semantic_document(
+        &self,
+        filter: &SessionFilter,
+        message_id: &str,
+    ) -> Result<Option<SemanticDocument>> {
+        let mut stmt = self.db.prepare_cached(&format!(
+            "SELECT {SESSION_COLUMNS},{MESSAGE_COLUMNS}
+             FROM message m JOIN session s ON s.id=m.session_id WHERE {FILTER} AND m.id=?4"
+        ))?;
+        Ok(stmt
+            .query_row(
+                params![
+                    filter.provider.map(Provider::as_str),
+                    filter.project,
+                    filter.title,
+                    message_id
+                ],
+                semantic_document,
+            )
+            .optional()?)
+    }
+
     pub fn sources(&self) -> Result<Vec<Source>> {
         let mut stmt = self.db.prepare(
             "SELECT s.id,s.provider,s.path,s.enabled,s.last_success,s.error,
@@ -141,4 +206,11 @@ impl Archive {
         )?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
+}
+
+fn semantic_document(row: &Row<'_>) -> rusqlite::Result<SemanticDocument> {
+    Ok(SemanticDocument {
+        session: session(row)?,
+        message: message(row, 9)?,
+    })
 }

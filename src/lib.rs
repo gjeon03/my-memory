@@ -5,6 +5,7 @@ mod ingest;
 mod model;
 mod query;
 pub mod runtime;
+pub mod semantic;
 
 pub use archive::{Archive, lock_writer};
 pub use model::{CollectionReport, Message, Provider, SearchHit, Session, SessionFilter, Source};
