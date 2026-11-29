@@ -22,12 +22,18 @@ fn provider(row: &Row<'_>, i: usize) -> rusqlite::Result<Provider> {
     })
 }
 
-fn session_columns() -> String {
+pub(crate) fn session_conflict() -> String {
     format!(
-        "s.id,s.provider,s.native_id,s.title,s.project,s.started_at,s.updated_at,s.message_count,
-         EXISTS(SELECT 1 FROM session sibling
+        "EXISTS(SELECT 1 FROM session sibling
                 WHERE sibling.provider=s.provider AND sibling.native_id=s.native_id AND sibling.id<>s.id
                 AND (instr(sibling.id,'{PINLOOM_SESSION_ID_PREFIX}')=1)=(instr(s.id,'{PINLOOM_SESSION_ID_PREFIX}')=1))"
+    )
+}
+
+fn session_columns() -> String {
+    format!(
+        "s.id,s.provider,s.native_id,s.title,s.project,s.started_at,s.updated_at,s.message_count,{}",
+        session_conflict()
     )
 }
 const FILTER: &str = "(?1 IS NULL OR s.provider=?1) AND (?2 IS NULL OR s.project=?2)

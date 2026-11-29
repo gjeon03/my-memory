@@ -2,6 +2,7 @@ mod adapters;
 mod archive;
 pub mod cli;
 mod ingest;
+pub mod mcp;
 mod model;
 pub mod pinloom;
 mod query;
