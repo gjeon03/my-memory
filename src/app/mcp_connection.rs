@@ -1,9 +1,9 @@
 use super::theme::*;
 use eframe::egui::{self, Button, Label, Ui};
+use rustix::fs::{Access, AtFlags, CWD, accessat};
 use serde_json::json;
 use std::{
     fs,
-    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
 };
 
@@ -33,9 +33,10 @@ impl McpConnection {
             return None;
         }
         let metadata = fs::symlink_metadata(command).ok()?;
-        if !metadata.is_file() || metadata.permissions().mode() & 0o111 == 0 {
+        if !metadata.is_file() {
             return None;
         }
+        accessat(CWD, command, Access::EXEC_OK, AtFlags::EACCESS).ok()?;
         serde_json::to_string_pretty(&json!({
             "mcpServers": {
                 "my-memory": {
@@ -76,6 +77,7 @@ impl McpConnection {
 mod tests {
     use super::*;
     use anyhow::Result;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 
     #[test]
     fn executable_and_data_paths_serialize_without_changing_spaces_or_unicode() -> Result<()> {
@@ -95,12 +97,21 @@ mod tests {
         fs::write(&bin, "#!/bin/sh\n")?;
         fs::set_permissions(&bin, fs::Permissions::from_mode(0o644))?;
         assert!(connection.setup_json().is_none());
+        if fs::metadata(&bin)?.uid() != 0 {
+            fs::set_permissions(&bin, fs::Permissions::from_mode(0o641))?;
+            assert!(connection.setup_json().is_none());
+        }
         fs::set_permissions(&bin, fs::Permissions::from_mode(0o755))?;
 
         let config: serde_json::Value = serde_json::from_str(&connection.setup_json().unwrap())?;
         let server = &config["mcpServers"]["my-memory"];
         assert_eq!(server["command"], bin.to_str().unwrap());
         assert_eq!(server["args"], json!(["--data-dir", data]));
+
+        let target = bin.with_file_name("other-executable");
+        fs::rename(&bin, &target)?;
+        symlink(&target, &bin)?;
+        assert!(connection.setup_json().is_none());
         Ok(())
     }
 }

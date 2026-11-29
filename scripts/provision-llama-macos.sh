@@ -9,6 +9,7 @@ fi
 project_dir=$(cd "$(dirname "$0")/.." && pwd -P)
 resources=${1:-"$project_dir/target/Resources"}
 runtime=llama-b12774
+notice=THIRD-PARTY-NOTICES.md
 asset="$runtime-bin-macos-arm64.tar.gz"
 sha256=70311c4751ed3221e63f47769327dd088d7400f76dcfb81c66ec843db165814d
 url="https://github.com/ggml-org/llama.cpp/releases/download/b12774/$asset"
@@ -84,7 +85,7 @@ fi
 /usr/bin/tar -xzf "$archive" --no-same-owner --no-same-permissions \
   -C "$staging" -T "$staging/members"
 staged="$staging/$runtime"
-install -m 644 "$project_dir/docs/THIRD-PARTY-NOTICES.md" "$staged/THIRD-PARTY-NOTICES.md"
+install -m 644 "$project_dir/docs/$notice" "$staged/$notice"
 if [ "$(lipo -archs "$staged/llama-server")" != arm64 ] ||
   ! env -i "$staged/llama-server" --version >/dev/null 2>&1; then
   printf '%s\n' 'The extracted arm64 runtime or one of its libraries could not load.' >&2
@@ -93,6 +94,8 @@ fi
 
 same_runtime() {
   [ ! -L "$runtime" ] && [ -d "$runtime" ] && [ -x "$runtime/llama-server" ] || return 1
+  [ ! -L "$runtime/$notice" ] || return 1
+  [ ! -e "$runtime/$notice" ] || [ -f "$runtime/$notice" ] || return 1
   for existing in "$runtime"/* "$runtime"/.[!.]* "$runtime"/..?*; do
     if [ -e "$existing" ] || [ -L "$existing" ]; then
       source="$staged/${existing##*/}"
@@ -100,7 +103,9 @@ same_runtime() {
     fi
   done
   for source in "$staged"/*; do
-    existing="$runtime/${source##*/}"
+    name=${source##*/}
+    [ "$name" != "$notice" ] || continue
+    existing="$runtime/$name"
     if [ -L "$source" ]; then
       [ -L "$existing" ] && [ "$(readlink "$existing")" = "$(readlink "$source")" ] || return 1
     else
@@ -109,16 +114,18 @@ same_runtime() {
   done
 }
 
-if [ -e "$runtime" ] || [ -L "$runtime" ]; then
+if [ ! -e "$runtime" ] && [ ! -L "$runtime" ]; then
+  mv -n "$staged" .
+fi
+
+if [ -d "$staged" ]; then
   if ! same_runtime; then
     printf 'Cannot replace an unrecognized runtime directory: %s/%s\n' "$(pwd -P)" "$runtime" >&2
     exit 1
   fi
-else
-  mv -n "$staged" .
-  if [ -d "$staged" ] && ! same_runtime; then
-    printf 'Runtime destination changed during provisioning: %s/%s\n' "$(pwd -P)" "$runtime" >&2
-    exit 1
+  # Refresh only the generated file after verifying all vendor files and links.
+  if ! cmp -s "$staged/$notice" "$runtime/$notice"; then
+    mv -fh "$staged/$notice" "$runtime/$notice"
   fi
 fi
 printf '%s/%s/llama-server\n' "$(pwd -P)" "$runtime"

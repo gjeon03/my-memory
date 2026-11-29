@@ -143,15 +143,7 @@ mv -f "$staging_dir/$notice" "$staged_resources/$notice"
 install -m 644 "$project_dir/docs/licenses/$license" "$staging_dir/$license"
 mv -f "$staging_dir/$license" "$staged_resources/licenses/$license"
 
-staged_runtime="$staged_resources/$llama_runtime"
-# The generated notice can change independently of the verified upstream runtime.
-if [ -d "$staged_runtime" ]; then
-  install -m 644 "$staged_resources/$notice" "$staging_dir/$notice"
-  mv -f "$staging_dir/$notice" "$staged_runtime/$notice"
-fi
 "$project_dir/scripts/provision-llama-macos.sh" "$staged_resources" >/dev/null
-sed 's#](licenses/#](../licenses/#g' "$staged_resources/$notice" > "$staging_dir/$notice"
-mv -f "$staging_dir/$notice" "$staged_runtime/$notice"
 
 cat > "$staging_dir/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
