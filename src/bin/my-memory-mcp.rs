@@ -17,7 +17,16 @@ fn main() -> ExitCode {
 
 fn run() -> Result<()> {
     let mut args = std::env::args_os().skip(1);
-    ensure!(args.next().is_some_and(|arg| arg == "--data-dir"), USAGE);
+    let first = args.next();
+    if first
+        .as_ref()
+        .is_some_and(|arg| arg == "--help" || arg == "-h")
+    {
+        ensure!(args.next().is_none(), USAGE);
+        eprintln!("{USAGE}");
+        return Ok(());
+    }
+    ensure!(first.is_some_and(|arg| arg == "--data-dir"), USAGE);
     let Some(data_dir) = args
         .next()
         .map(PathBuf::from)
