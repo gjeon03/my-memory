@@ -199,15 +199,10 @@ fn google_client() -> Result<Client, SearchError> {
 
 pub(super) async fn check(
     request: EvidenceRequest,
-    credential_file: &Path,
+    credential_file: Option<&Path>,
 ) -> Result<EvidenceResult, SearchError> {
     let ids = validate_input(&request)?;
-    let key = credential(
-        request
-            .credential_file
-            .as_deref()
-            .unwrap_or(credential_file),
-    )?;
+    let key = credential(request.credential_file.as_deref().or(credential_file))?;
     let payload = request_payload(&request, &ids);
     let body = send(&google_client()?, request.model.endpoint(), key, &payload).await?;
     let judgment = parse_response(request.model, &body, &ids)?;
@@ -535,14 +530,14 @@ fn key_header(value: &str) -> Result<HeaderValue, SearchError> {
     Ok(header)
 }
 
-fn credential(path: &Path) -> Result<HeaderValue, SearchError> {
+fn credential(path: Option<&Path>) -> Result<HeaderValue, SearchError> {
     match std::env::var("GEMINI_API_KEY") {
         Ok(key) if !key.trim().is_empty() => return key_header(key.trim()),
         Err(std::env::VarError::NotUnicode(_)) => return Err(SearchError::CredentialMissing),
         _ => {}
     }
     let fd = rustix::fs::open(
-        path,
+        path.ok_or(SearchError::CredentialMissing)?,
         rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::NONBLOCK | rustix::fs::OFlags::CLOEXEC,
         rustix::fs::Mode::empty(),
     )

@@ -146,6 +146,75 @@ fn invalid_explicit_artifact_is_preserved() -> Result<()> {
 }
 
 #[test]
+fn evidence_ignores_an_unselected_env_file_in_the_data_directory() -> Result<()> {
+    const PROBE: &str = "MY_MEMORY_TEST_UNSELECTED_CREDENTIAL";
+    if std::env::var_os(PROBE).is_none() {
+        let result = ProcessCommand::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "evidence_ignores_an_unselected_env_file_in_the_data_directory",
+            ])
+            .env_remove("GEMINI_API_KEY")
+            .env(PROBE, "1")
+            .output()?;
+        anyhow::ensure!(
+            result.status.success(),
+            "credential scope regression failed: {}",
+            String::from_utf8_lossy(&result.stdout)
+        );
+        return Ok(());
+    }
+    assert!(std::env::var_os("GEMINI_API_KEY").is_none());
+    let mut fixture = Fixture::new(Provider::Claude)?;
+    let source_text = "Synthetic candidate";
+    collect(&mut fixture, &[source_text])?;
+    // A duplicate assignment makes accidental file selection observable without making a network request.
+    std::fs::write(
+        fixture.data.join(".env"),
+        "GEMINI_API_KEY=synthetic-value\nGEMINI_API_KEY=synthetic-other-value\n",
+    )?;
+    let doc = fixture
+        .archive
+        .semantic_batch(&SessionFilter::default(), None, 1)?
+        .documents
+        .remove(0);
+    let candidate = EvidenceCandidate::from(&SemanticHit {
+        message_id: doc.message.id,
+        session: doc.session,
+        sequence: doc.message.sequence,
+        role: doc.message.role,
+        timestamp: doc.message.timestamp,
+        byte_range: 0..source_text.len(),
+        excerpt: source_text.to_owned(),
+        score: 1.0,
+    });
+    let mut probe = Probe::new(fixture_config(&fixture))?;
+    for (generation, credential_file, error) in [
+        (1, None, SearchError::CredentialMissing),
+        (
+            2,
+            Some(fixture.data.join(".env")),
+            SearchError::CredentialFile,
+        ),
+    ] {
+        assert!(probe.service.submit(
+            generation,
+            Command::Evidence(EvidenceRequest {
+                model: EvidenceModel::Decision,
+                query: "Synthetic question".to_owned(),
+                candidates: vec![candidate.clone()],
+                credential_file,
+            })
+        ));
+        assert_eq!(
+            probe.finish(generation, JobKind::Evidence)?.unwrap_err(),
+            error
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn newer_search_discards_buffered_results_and_cancel_does_not_poison_later_searches() -> Result<()>
 {
     let mut fixture = Fixture::new(Provider::Claude)?;

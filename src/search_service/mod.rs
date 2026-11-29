@@ -35,6 +35,7 @@ pub struct SearchConfig {
     pub data_dir: PathBuf,
     pub runtime_path: Option<PathBuf>,
     pub model_path: Option<PathBuf>,
+    /// Explicit fallback for evidence requests without a selected credential file.
     pub credential_file: Option<PathBuf>,
 }
 

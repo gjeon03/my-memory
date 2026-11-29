@@ -1,8 +1,7 @@
 use std::{
     fs::{self, File, Metadata},
     io::{self, Read, Write},
-    net::{Ipv4Addr, TcpListener},
-    os::unix::fs::MetadataExt,
+    os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{Arc, Mutex},
@@ -10,10 +9,13 @@ use std::{
     time::{Duration, Instant},
 };
 
-use reqwest::Client;
+use http_body_util::{BodyExt, Full, Limited};
+use hyper::{Method, Request, body::Bytes, header};
+use hyper_util::rt::TokioIo;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use tempfile::NamedTempFile;
+use tempfile::{NamedTempFile, TempDir};
+use tokio::net::UnixStream;
 
 use crate::semantic::{EMBEDDING_DIMENSIONS, MODEL_IDENTITY, MODEL_SHA256};
 
@@ -26,6 +28,7 @@ const MODEL_URL: &str = "https://huggingface.co/ggml-org/embeddinggemma-2-GGUF/r
 const MODEL_BYTES: u64 = 309_855_456;
 const MODEL_FILENAME: &str = "embeddinggemma-2-Q8_0.gguf";
 const RUNTIME_DIR: &str = "llama-b12774";
+const SOCKET_NAME: &str = "llama.sock";
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(25);
 const EMBEDDING_TIMEOUT: Duration = Duration::from_secs(20);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(600);
@@ -131,8 +134,7 @@ fn bundled_runtime() -> Option<PathBuf> {
 
 struct Instance {
     process: Process,
-    client: Client,
-    endpoint: String,
+    socket_dir: TempDir,
     key: String,
 }
 
@@ -152,26 +154,16 @@ impl Instance {
             .into_iter()
             .map(|byte| format!("{byte:02x}"))
             .collect();
-        let listener =
-            TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(|_| SearchError::ModelStartup)?;
-        let port = listener
-            .local_addr()
-            .map_err(|_| SearchError::ModelStartup)?
-            .port();
-        let client = http::client(EMBEDDING_TIMEOUT)
-            .build()
-            .map_err(|_| SearchError::ModelStartup)?;
+        let socket_dir = socket_directory().map_err(|_| SearchError::ModelStartup)?;
         let mut command = Command::new(runtime);
         command
             .env_clear()
             .env("LLAMA_API_KEY", &key)
             .arg("-m")
             .arg(model)
+            .arg("--host")
+            .arg(socket_dir.path().join(SOCKET_NAME))
             .args([
-                "--host",
-                "127.0.0.1",
-                "--port",
-                &port.to_string(),
                 "--embedding",
                 "--no-webui",
                 "--log-disable",
@@ -187,12 +179,10 @@ impl Instance {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        drop(listener);
         let process = processes.spawn(&mut command, cancellation)?;
         let instance = Self {
             process,
-            client,
-            endpoint: format!("http://127.0.0.1:{port}"),
+            socket_dir,
             key,
         };
         tokio::time::timeout(deadline, instance.await_health())
@@ -206,27 +196,53 @@ impl Instance {
         struct Health {
             status: String,
         }
-        let endpoint = format!("{}/health", self.endpoint);
         loop {
             if !self.process.is_running() {
                 return Err(SearchError::ModelStartup);
             }
-            let response = self
-                .client
-                .get(&endpoint)
-                .bearer_auth(&self.key)
-                .timeout(Duration::from_millis(400))
-                .send()
-                .await;
-            if let Ok(response) = response
-                && response.status().is_success()
-                && let Some(body) = http::capped_body(response, 1024).await
+            let request = request_builder()
+                .uri("/health")
+                .body(Full::new(Bytes::new()))
+                .map_err(|_| SearchError::ModelStartup)?;
+            let response =
+                tokio::time::timeout(Duration::from_millis(400), self.exchange(request, 1024))
+                    .await;
+            if let Ok(Some(body)) = response
                 && serde_json::from_slice::<Health>(&body).is_ok_and(|health| health.status == "ok")
                 && self.process.is_running()
             {
                 return Ok(());
             }
             tokio::time::sleep(Duration::from_millis(75)).await;
+        }
+    }
+
+    async fn exchange(&self, request: Request<Full<Bytes>>, limit: usize) -> Option<Bytes> {
+        let stream = UnixStream::connect(self.socket_dir.path().join(SOCKET_NAME))
+            .await
+            .ok()?;
+        let peer_pid = u32::try_from(stream.peer_cred().ok()?.pid()?).ok()?;
+        if peer_pid != self.process.id || !self.process.is_running() {
+            return None;
+        }
+        let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+            .await
+            .ok()?;
+        let read = async {
+            let response = sender.send_request(request).await.ok()?;
+            if !response.status().is_success() {
+                return None;
+            }
+            let limited = Limited::new(response.into_body(), limit);
+            Some(limited.collect().await.ok()?.to_bytes())
+        };
+        tokio::pin!(connection, read);
+        tokio::select! {
+            result = &mut read => result,
+            result = &mut connection => {
+                result.ok()?;
+                read.await
+            }
         }
     }
 
@@ -245,23 +261,25 @@ impl Instance {
             error: Option<serde_json::Value>,
         }
 
-        let response = self
-            .client
-            .post(format!("{}/v1/embeddings", self.endpoint))
-            .bearer_auth(&self.key)
-            .json(&serde_json::json!({
-                "model": MODEL_IDENTITY,
-                "input": [text],
-                "encoding_format": "float"
-            }))
-            .send()
-            .await
+        let payload = serde_json::json!({
+            "model": MODEL_IDENTITY,
+            "input": [text],
+            "encoding_format": "float"
+        })
+        .to_string();
+        let mut auth = header::HeaderValue::from_str(&format!("Bearer {}", self.key))
             .map_err(|_| SearchError::Embedding)?;
-        if !response.status().is_success() {
-            return Err(SearchError::Embedding);
-        }
-        let body = http::capped_body(response, 65_536)
+        auth.set_sensitive(true);
+        let request = request_builder()
+            .method(Method::POST)
+            .uri("/v1/embeddings")
+            .header(header::AUTHORIZATION, auth)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Full::new(Bytes::from(payload)))
+            .map_err(|_| SearchError::Embedding)?;
+        let body = tokio::time::timeout(EMBEDDING_TIMEOUT, self.exchange(request, 65_536))
             .await
+            .map_err(|_| SearchError::Embedding)?
             .ok_or(SearchError::Embedding)?;
         let Embeddings {
             data: [row],
@@ -279,6 +297,19 @@ impl Instance {
         }
         Ok(row.embedding)
     }
+}
+
+fn request_builder() -> hyper::http::request::Builder {
+    Request::builder()
+        .header(header::HOST, "localhost")
+        .header(header::CONNECTION, "close")
+}
+
+fn socket_directory() -> io::Result<TempDir> {
+    tempfile::Builder::new()
+        .prefix("my-memory-")
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in("/tmp")
 }
 
 #[derive(Clone, PartialEq, Eq)]

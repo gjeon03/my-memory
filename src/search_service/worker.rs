@@ -32,9 +32,6 @@ pub(super) async fn run(
     let mut engine = Engine::new(&config, processes);
     let mut state = engine.state();
     events.emit(None, Event::Model(state));
-    let credential = config
-        .credential_file
-        .unwrap_or_else(|| config.data_dir.join(".env"));
 
     loop {
         if engine
@@ -65,7 +62,7 @@ pub(super) async fn run(
         let result = tokio::select! {
             biased;
             _ = ticket.cancel.notified() => Err(SearchError::Cancelled),
-            result = execute(job.command, &config.data_dir, &credential, &mut engine, idle_timeout, &ticket.cancel, &mut reporter) => result,
+            result = execute(job.command, &config.data_dir, config.credential_file.as_deref(), &mut engine, idle_timeout, &ticket.cancel, &mut reporter) => result,
         };
         engine.clear_interrupted_embedding();
         reporter.model(&engine);
@@ -133,7 +130,7 @@ impl JobEvents<'_> {
 async fn execute(
     command: Command,
     data_dir: &Path,
-    credential: &Path,
+    credential: Option<&Path>,
     engine: &mut Engine,
     idle_timeout: Duration,
     cancellation: &Cancellation,
