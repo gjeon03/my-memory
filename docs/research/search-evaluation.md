@@ -2,6 +2,8 @@
 
 2026-11-27. `feat/search-evaluation`에서 실행한 격리 실험이다. **제품 기본 검색이나 앱 번들에는 아직 모델을 넣지 않았다.** 사용자가 승인한 범위는 후보 비교와 후속 구조 제안이다. [설계](../superpowers/specs/2026-11-27-search-evaluation-design.md), [계획](../superpowers/plans/2026-11-27-search-evaluation.md), [모델 고정 정보](search-model-lock.json)
 
+**11월 30일 후속:** 키 연결 후 Gemini Decision 1과 Flash-Lite의 실측을 완료했다. 아래의 키 미제공·미측정 설명은 11월 27일 당시 기록이다. 최신 클라우드 결과와 권장안은 [Google 판단 모델 후속 비교](search-cloud-evaluation.md)에 있다.
+
 ## 먼저 확인한 결과
 
 - 의미 검색은 이 합성 자료에서 기존 문자열 검색보다 관련 근거를 잘 찾았다. 가벼운 기본 후보는 **EmbeddingGemma 2 Q8 텍스트 모델**, 비교를 계속할 후보는 **Qwen3-Embedding-0.6B Q8**이다. 작은 점수 차이로 일반적인 우승 모델을 선언하지 않는다.

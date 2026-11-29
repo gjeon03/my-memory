@@ -111,16 +111,29 @@
     {
       "provider": "google-decision",
       "model": "gemini-decision-1",
-      "status": "unavailable_missing_credentials",
+      "status": "measured",
       "docs": "https://aistudio.google.com/docs/models/gemini-decision-1",
-      "measured_queries": 0,
-      "unavailable_queries": 42
+      "measured_queries": 42,
+      "unavailable_queries": 0,
+      "successful_queries": 42,
+      "catalogue_version": "gemini-decision-1",
+      "observed_model_versions": [],
+      "weights_pinned": false
     },
     {
       "provider": "google-generate",
       "model_family": "Gemini Flash",
-      "status": "credentials_and_available_model_id_pending",
-      "docs": "https://aistudio.google.com/docs/models"
+      "status": "measured",
+      "docs": "https://aistudio.google.com/docs/models/gemini-3.5-flash-lite",
+      "model": "gemini-3.5-flash-lite",
+      "measured_queries": 42,
+      "unavailable_queries": 0,
+      "successful_queries": 42,
+      "catalogue_version": "3.5-flash-lite-07-2026",
+      "observed_model_versions": [
+        "gemini-3.5-flash-lite"
+      ],
+      "weights_pinned": false
     }
   ],
   "corpus_sha256": "fc492049be1ce1c0b8678b7d208b72d644c1c7a198a886298e22b5b22a23d5e0",
@@ -139,5 +152,7 @@
     "source": "EG2 hybrid RRF(k=60), top20; chosen before model comparisons",
     "query_set_sha256": "ae4da4dc278430e382c6a4f345522be2a041fc86b28e35e104afd9c5b5329378"
   },
-  "measurement_summary": "search-evaluation-results.json"
+  "measurement_summary": "search-evaluation-results.json",
+  "cloud_verified_at": "2026-11-30",
+  "cloud_measurement_summary": "search-cloud-evaluation-results.json"
 }
