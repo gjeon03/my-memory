@@ -64,9 +64,11 @@ impl Query {
 
 pub struct SearchMatch {
     pub session: Session,
+    pub message_id: String,
     pub sequence: usize,
     pub role: String,
     pub timestamp: Option<String>,
+    pub byte_range: std::ops::Range<usize>,
     pub excerpt: String,
     pub highlight: std::ops::Range<usize>,
 }
@@ -99,12 +101,19 @@ impl SearchMatch {
         });
         Self {
             session: hit.session,
+            message_id: hit.message.id,
             sequence: hit.message.sequence,
             role: hit.message.role,
             timestamp: hit.message.timestamp,
+            byte_range: start..limit,
             excerpt,
             highlight: begin..end,
         }
+    }
+
+    pub fn source_excerpt(&self) -> &str {
+        let prefix = usize::from(self.byte_range.start > 0) * '…'.len_utf8();
+        &self.excerpt[prefix..prefix + self.byte_range.len()]
     }
 }
 

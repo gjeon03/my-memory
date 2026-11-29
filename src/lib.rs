@@ -5,6 +5,7 @@ mod ingest;
 mod model;
 mod query;
 pub mod runtime;
+pub mod search_service;
 pub mod semantic;
 
 pub use archive::{Archive, lock_writer};
