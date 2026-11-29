@@ -1,0 +1,11 @@
+{
+  "package": "rmcp",
+  "version": "3.12.0",
+  "repository": "https://github.com/modelcontextprotocol/rust-sdk",
+  "revision": "e81f92432dd8411ee5f021707e998c4a08e68b12",
+  "manifest_license": "Apache-2.0",
+  "license_note": "Upstream LICENSE preserves MIT contributions for which relicensing consent has not been granted; retain the complete transition notice and terms.",
+  "license_file": "../licenses/rmcp-3.12.0-LICENSE.txt",
+  "license_sha256": "0382b0057770ca05e9c350a50aa3b1c1fea84da0bc81d723bf00b9aa841be58a",
+  "use": "Official stdio server dependency, no upstream source edits"
+}

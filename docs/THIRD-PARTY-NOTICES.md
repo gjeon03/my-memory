@@ -1,5 +1,13 @@
 # Third-party notices
 
+## MCP Rust SDK
+
+The read-only MCP executable uses the official `rmcp` 3.12.0 crate, from modelcontextprotocol/rust-sdk revision `e81f92432dd8411ee5f021707e998c4a08e68b12`. The crate manifest declares Apache-2.0. Its LICENSE also retains MIT terms for contributions whose authors have not consented to relicensing. The complete upstream transition notice and terms are included at the application's `Contents/Resources/licenses/rmcp-3.12.0-LICENSE.txt` and the source repository's `docs/licenses/rmcp-3.12.0-LICENSE.txt`.
+
+- [Pinned upstream source](https://github.com/modelcontextprotocol/rust-sdk/tree/e81f92432dd8411ee5f021707e998c4a08e68b12)
+- [Upstream license at the pinned revision](https://github.com/modelcontextprotocol/rust-sdk/blob/e81f92432dd8411ee5f021707e998c4a08e68b12/LICENSE)
+- The source repository records package and license checksums in `docs/research/mcp-sdk-lock.json`.
+
 ## llama.cpp
 
 My Memory includes the unmodified arm64 macOS `llama-server` and its dynamic libraries from ggml-org/llama.cpp release b12774, revision `171527522610996f5f0acf12334e185156ca8f44`. Copyright (c) 2023-2026 The ggml authors. The included `LICENSE` contains the MIT license.

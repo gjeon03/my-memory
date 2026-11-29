@@ -82,6 +82,8 @@ git diff --check
 
 ## 개발 단계 구분
 
+Pinloom JSON 내보내기 검사·가져오기와 읽기 전용 MCP를 같은 보관소에 연결했다. [사용법](import-mcp.md)과 [검증 결과](research/import-mcp-validation.md)에 현재 범위를 기록했다. MCP는 앱이 닫힌 뒤에도 저장된 원문을 조회할 수 있지만 수집기를 실행하지 않는다. 앱·CLI·MCP 실행 파일이 같은 버전의 보관소를 사용하도록 번들을 함께 갱신한다. 번들 스크립트는 Xcode Command Line Tools의 `cc`로 임시 원자 교체 도구를 만들며, 앱 실행에 별도 C 도구나 Python은 필요 없다.
+
 보관·원문 검색은 AI 모델 호출 없이 작동한다. 의미 검색·색인은 로컬 모델을, 근거 확인은 선택한 Google 모델을 사용한다. 수집 이벤트는 모델을 자동 실행하지 않는다. 창을 닫거나 `⌘Q`를 누르면 앱·수집 스레드와 앱 소유 모델이 종료된다. 세션 요약·주제 연결·MCP 부트스트랩·전역 단축키·메뉴 막대 상주·추가 CLI·업데이트 배포는 후속 단계다.
 
 수집 일시정지나 종료 요청 시 이미 시작한 파일의 저장을 마친 다음 멈춘다. 나머지 폴더 전체를 끝낼 때까지 기다리지 않으며, 부분 완료 상태를 전체 수집 성공으로 표시하지 않는다. 재개하면 보관된 발언은 중복하지 않고 남은 파일을 확인한다.
@@ -105,6 +107,7 @@ git diff --check
 | `tempfile` 3.27.0, `getrandom` 0.4.3 | 임시 모델·소켓 경로, 실행별 인증값 | MIT OR Apache-2.0 |
 | `reqwest` 0.13.5, `native-tls` 0.2.18 | 고정 HTTPS 다운로드와 명시적 Google 요청 | MIT OR Apache-2.0 |
 | `tokio` 1.54.1, `hyper` 1.13.0, `hyper-util` 0.1.21, `http-body-util` 0.1.5 | 검색 작업자와 PID 검증된 Unix 소켓 HTTP 연결 | MIT |
+| `rmcp` 3.12.0 | 공식 Rust SDK 기반 읽기 전용 stdio MCP | Apache-2.0, 상류 고지의 MIT 잔존 기여 조건 포함 |
 | llama.cpp b12774 | 별도 자식 프로세스의 로컬 추론 | MIT |
 | EmbeddingGemma 2 Q8 GGUF | 요청 시 별도 다운로드하는 로컬 임베딩 | Apache-2.0 |
 
