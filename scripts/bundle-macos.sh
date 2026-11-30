@@ -29,6 +29,7 @@ notice=THIRD-PARTY-NOTICES.md
 icon=MyMemory.icns
 icon_source="$project_dir/resources/icons/my-memory.png"
 licenses='rmcp-3.12.0-LICENSE.txt toml_edit-0.25.18-LICENSE-MIT.txt toml_writer-1.2.0-LICENSE-MIT.txt'
+font_licenses='IBMPlexSansKR-LICENSE.txt IBMPlexMono-LICENSE.txt'
 skill=skills/my-memory-setup/SKILL.md
 llama_runtime=llama-b12774
 
@@ -51,7 +52,7 @@ validate_bundle() {
   for path in "$contents/Info.plist" "$resources/$icon" "$resources/$notice" "$resources/$llama_runtime/$notice" "$resources/$skill"; do
     validate_optional_file "$path"
   done
-  for license in $licenses; do
+  for license in $licenses $font_licenses; do
     validate_optional_file "$resources/licenses/$license"
   done
   for name in $executables; do
@@ -149,6 +150,10 @@ install -m 644 "$project_dir/docs/$notice" "$staging_dir/$notice"
 mv -f "$staging_dir/$notice" "$staged_resources/$notice"
 for license in $licenses; do
   install -m 644 "$project_dir/docs/licenses/$license" "$staging_dir/$license"
+  mv -f "$staging_dir/$license" "$staged_resources/licenses/$license"
+done
+for license in $font_licenses; do
+  install -m 644 "$project_dir/resources/fonts/$license" "$staging_dir/$license"
   mv -f "$staging_dir/$license" "$staged_resources/licenses/$license"
 done
 install -m 644 "$project_dir/resources/$skill" "$staging_dir/SKILL.md"

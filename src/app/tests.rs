@@ -4,7 +4,7 @@ use std::io::Write;
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, ensure};
-use my_memory::Archive;
+use my_memory::{Archive, Provider};
 
 pub(super) fn wait_for(app: &mut MemoryApp, ready: impl Fn(&MemoryApp) -> bool) -> Result<()> {
     let end = Instant::now() + Duration::from_secs(5);
@@ -384,31 +384,39 @@ fn visible_connection_labels(output: &egui::FullOutput) -> impl Iterator<Item = 
 
 fn click_connection_label(ctx: &Context, app: &mut MemoryApp, label: &str) -> Result<()> {
     let output = connection_frame(ctx, app, vec![]);
-    let pos = output
-        .shapes
-        .iter()
-        .find_map(|shape| {
-            let egui::Shape::Text(text) = &shape.shape else {
-                return None;
-            };
-            let visible = text.visual_bounding_rect().intersect(shape.clip_rect);
-            (text.galley.text() == label && visible.is_positive()).then(|| visible.center())
-        })
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "connection control is outside the viewport: {label} (visible: {:?})",
-                visible_connection_labels(&output).collect::<Vec<_>>()
-            )
-        })?;
+    let pos = label_position(&output, label).ok_or_else(|| {
+        anyhow::anyhow!(
+            "connection control is outside the viewport: {label} (visible: {:?})",
+            visible_connection_labels(&output).collect::<Vec<_>>()
+        )
+    })?;
+    for events in pointer_click(pos) {
+        connection_frame(ctx, app, events);
+    }
+    Ok(())
+}
+
+fn label_position(output: &egui::FullOutput, label: &str) -> Option<egui::Pos2> {
+    output.shapes.iter().find_map(|shape| {
+        let egui::Shape::Text(text) = &shape.shape else {
+            return None;
+        };
+        let visible = text.visual_bounding_rect().intersect(shape.clip_rect);
+        (text.galley.text() == label && visible.is_positive()).then(|| visible.center())
+    })
+}
+
+fn pointer_click(pos: egui::Pos2) -> [Vec<egui::Event>; 2] {
     let button = |pressed| egui::Event::PointerButton {
         pos,
         button: egui::PointerButton::Primary,
         pressed,
         modifiers: egui::Modifiers::NONE,
     };
-    connection_frame(ctx, app, vec![egui::Event::PointerMoved(pos), button(true)]);
-    connection_frame(ctx, app, vec![button(false)]);
-    Ok(())
+    [
+        vec![egui::Event::PointerMoved(pos), button(true)],
+        vec![button(false)],
+    ]
 }
 
 fn wait_for_connection_label(ctx: &Context, app: &mut MemoryApp, label: &str) -> Result<()> {
@@ -448,6 +456,131 @@ fn synthetic_connection_app(ctx: &Context, base: &Path) -> Result<MemoryApp> {
     );
     app.view = View::Connections;
     Ok(app)
+}
+
+fn shell_frame(
+    ctx: &Context,
+    app: &mut MemoryApp,
+    width: f32,
+    events: Vec<egui::Event>,
+) -> egui::FullOutput {
+    let mut output = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(width, 860.),
+            )),
+            events,
+            ..Default::default()
+        },
+        |ui| app.shell(ui),
+    );
+    output.textures_delta.clear();
+    output
+}
+
+fn click_shell(
+    ctx: &Context,
+    app: &mut MemoryApp,
+    width: f32,
+    label: &str,
+    x: Option<f32>,
+) -> Result<()> {
+    let frame = shell_frame(ctx, app, width, vec![]);
+    let mut pos = label_position(&frame, label)
+        .ok_or_else(|| anyhow::anyhow!("missing shell control: {label}"))?;
+    if let Some(x) = x {
+        pos.x = x;
+    }
+    for events in pointer_click(pos) {
+        shell_frame(ctx, app, width, events);
+    }
+    Ok(())
+}
+
+#[test]
+fn empty_archive_opens_setup_and_manual_entry_without_writing_settings() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let base = temp.path().canonicalize()?;
+    let ctx = Context::default();
+    let mut app = synthetic_connection_app(&ctx, &base)?;
+    app.change_view(View::Records);
+    wait_for(&mut app, |a| a.catalog_ready && a.snapshot.is_some())?;
+    let frame = shell_frame(&ctx, &mut app, 1360., vec![]);
+    ensure!(label_position(&frame, "표시할 세션이 없습니다.").is_none());
+    click_shell(&ctx, &mut app, 1360., "AI로 설정하기", None)?;
+    ensure!(app.view == View::Connections);
+    let frame = shell_frame(&ctx, &mut app, 1360., vec![]);
+    ensure!(label_position(&frame, "설치 미리보기").is_some());
+    click_shell(&ctx, &mut app, 1360., "기록", Some(204.))?;
+    ensure!(app.view == View::Records);
+    click_shell(&ctx, &mut app, 640., "직접 폴더 연결", None)?;
+    ensure!(app.view == View::Connections);
+    shell_frame(&ctx, &mut app, 640., vec![]);
+    let frame = shell_frame(&ctx, &mut app, 640., vec![]);
+    ensure!(
+        label_position(&frame, "폴더의 절대 경로").is_some(),
+        "manual entry did not scroll into view: {:?}",
+        visible_connection_labels(&frame).collect::<Vec<_>>()
+    );
+    click_shell(&ctx, &mut app, 640., "기록", None)?;
+    ensure!(app.view == View::Records);
+    ensure!(
+        Archive::open_read_only(&app.data_dir)?
+            .sources()?
+            .is_empty()
+    );
+    ensure!(!base.join("home/.claude.json").exists());
+    Ok(())
+}
+
+#[test]
+fn sidebar_row_edge_filters_sessions_and_toolbar_search_opens_matching_message() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let base = temp.path().canonicalize()?;
+    let archive = base.join("archive");
+    let root = base.join("records");
+    fs::create_dir(&root)?;
+    let body = "A unique navigation fixture";
+    let record = serde_json::json!({"sessionId":"fixture", "type":"user","message":{"role":"user","content":body}});
+    fs::write(root.join("dialog.jsonl"), format!("{record}\n"))?;
+    Archive::open(&archive)?.add_source(Provider::Claude, &root)?;
+    let ctx = Context::default();
+    let mut app = synthetic_connection_app(&ctx, &base)?;
+    app.change_view(View::Records);
+    wait_for(&mut app, |a| a.messages.len() == 1)?;
+    click_shell(&ctx, &mut app, 1360., "Codex", Some(204.))?;
+    ensure!(app.filter.provider == Some(Provider::Codex) && app.session.is_none());
+    let frame = shell_frame(&ctx, &mut app, 1360., vec![]);
+    ensure!(label_position(&frame, "필터 초기화").is_some());
+    click_shell(&ctx, &mut app, 1360., "모든 도구", Some(204.))?;
+    wait_for(&mut app, |a| a.messages.len() == 1)?;
+    click_shell(&ctx, &mut app, 640., "기록에서 검색", None)?;
+    shell_frame(
+        &ctx,
+        &mut app,
+        640.,
+        vec![egui::Event::Text("navigation".into())],
+    );
+    wait_for(&mut app, |a| !a.search_busy && a.hits.len() == 1)?;
+    ensure!(app.view == View::Search);
+    shell_frame(
+        &ctx,
+        &mut app,
+        640.,
+        vec![egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+    );
+    wait_for(&mut app, |a| {
+        a.view == View::Records && a.target == Some(0) && a.messages.len() == 1
+    })?;
+    ensure!(app.messages[0].body == body);
+    Ok(())
 }
 
 fn scroll_connections(ctx: &Context, app: &mut MemoryApp, points: f32) -> Result<()> {
@@ -521,8 +654,11 @@ fn connection_request_can_be_confirmed_and_install_preview_applied_by_pointer() 
     click_connection_label(&ctx, &mut app, "확인하고 연결")?;
     wait_for(&mut app, |a| a.catalog.len() == 1)?;
     assert_eq!(inbox.status(&request.id)?.status, RequestStatus::Connected);
+    click_connection_label(&ctx, &mut app, "AI로 설정하기")?;
+    wait_for_connection_label(&ctx, &mut app, "설치 미리보기")?;
     click_connection_label(&ctx, &mut app, "설치 미리보기")?;
-    wait_for_connection_label(&ctx, &mut app, "적용할 설정")?;
+    scroll_to_connection_label(&ctx, &mut app, "적용할 설정")?;
+    scroll_to_connection_label(&ctx, &mut app, settings.to_str().unwrap())?;
     let output = connection_frame(&ctx, &mut app, vec![]);
     let labels: Vec<_> = visible_connection_labels(&output).collect();
     assert!(labels.contains(&settings.to_str().unwrap()));
@@ -535,8 +671,8 @@ fn connection_request_can_be_confirmed_and_install_preview_applied_by_pointer() 
 
     scroll_to_connection_label(&ctx, &mut app, "설정 적용")?;
     click_connection_label(&ctx, &mut app, "설정 적용")?;
-    scroll_connections(&ctx, &mut app, 1000.)?;
-    wait_for_connection_label(&ctx, &mut app, "설정 준비 완료 · 클라이언트 재연결 필요")?;
+    scroll_connections(&ctx, &mut app, 2000.)?;
+    scroll_to_connection_label(&ctx, &mut app, "설정 준비 완료 · 클라이언트 재연결 필요")?;
     let installed: serde_json::Value = serde_json::from_slice(&fs::read(&settings)?)?;
     assert_eq!(installed["credential"], "keep-private");
     assert_eq!(
@@ -562,7 +698,7 @@ fn direct_connection_detects_supported_records_after_keyboard_input() -> Result<
         "type": "user", "sessionId": "direct",
         "message": {"role": "user", "content": "Manually collected fixture"}
     });
-    wait_for_connection_label(&ctx, &mut app, "기본 탐색 폴더")?;
+    wait_for_connection_label(&ctx, &mut app, "AI CLI")?;
     wait_for_connection_label(&ctx, &mut app, "읽기 전용 MCP 설정")?;
     click_connection_label(&ctx, &mut app, "직접 폴더 연결")?;
     wait_for_connection_label(&ctx, &mut app, "기록 폴더")?;

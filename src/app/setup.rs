@@ -4,6 +4,7 @@ use my_memory::bootstrap::{
     self, AI_REQUEST, Applied, Client, InstallPreview, InstallReport, InstallSpec, RootStatus,
     SERVER_NAMES,
 };
+use my_memory::{Provider, runtime::Snapshot};
 use std::{
     collections::BTreeSet,
     ffi::OsString,
@@ -57,7 +58,7 @@ impl Paths {
 }
 
 struct Inspection {
-    executable: Option<PathBuf>,
+    executables: [Option<PathBuf>; 2],
     archive: PathBuf,
     roots: Vec<(PathBuf, RootStatus)>,
     manual: McpConnection,
@@ -72,6 +73,7 @@ enum Outcome {
 pub(super) struct SetupUi {
     paths: Paths,
     client: Client,
+    expanded: bool,
     edit_paths: bool,
     inspect_needed: bool,
     inspection: Option<Inspection>,
@@ -125,6 +127,7 @@ impl SetupUi {
         Self {
             paths,
             client,
+            expanded: false,
             edit_paths: false,
             inspect_needed: true,
             inspection: None,
@@ -150,7 +153,6 @@ impl SetupUi {
 
     fn inspect(&mut self, ctx: &Context) {
         let paths = self.paths.clone();
-        let client = self.client;
         self.inspect_needed = false;
         self.launch(ctx, move || {
             let archive = paths.archive.canonicalize().unwrap_or(paths.archive);
@@ -165,10 +167,11 @@ impl SetupUi {
                 (path, status)
             })
             .collect();
-            let executable = client.executable(&paths.search_path);
+            let executables =
+                [Client::Claude, Client::Codex].map(|client| client.executable(&paths.search_path));
             let manual = McpConnection::inspect(paths.mcp, &archive);
             Outcome::Inspected(Inspection {
-                executable,
+                executables,
                 archive,
                 roots,
                 manual,
@@ -257,68 +260,149 @@ impl SetupUi {
         }
     }
 
-    pub(super) fn show(&mut self, ui: &mut Ui) {
+    pub(super) fn open(&mut self) {
+        self.expanded = true;
+    }
+
+    pub(super) fn show(&mut self, ui: &mut Ui, snapshot: Option<&Snapshot>) {
         self.poll();
         if self.inspect_needed && self.progress.is_none() {
             self.inspect(ui.ctx());
         }
-        frame(CANVAS, 12, 12)
-            .stroke(egui::Stroke::new(1., BORDER))
-            .corner_radius(5.)
-            .show(ui, |ui| {
-                ui.label(title("AI로 설정하기"));
-                ui.label("AI가 허용한 폴더에서 기록 형식을 확인하고 연결을 제안합니다. 보관은 앱에서 확인한 뒤 시작합니다.");
-                ui.add_enabled_ui(self.progress.is_none(), |ui| {
-                    self.show_paths(ui);
-                    self.show_roots(ui);
-                    ui.horizontal_wrapped(|ui| {
-                        if ui.add_enabled(self.inspection.is_some(), Button::new("설치 미리보기")).clicked() {
-                            self.request_preview(ui.ctx());
-                        }
-                        if ui.button("AI 요청 복사").clicked() {
-                            ui.ctx().copy_text(AI_REQUEST.into());
+        ui.label(semibold("AI CLI", 20.));
+        ui.label(
+            egui::RichText::new(
+                "CLI 설치 여부와 관계없이 지원되는 기록 폴더를 연결할 수 있습니다.",
+            )
+            .color(SECONDARY),
+        );
+        ui.add_space(3.);
+        card(PAPER, 16, 8).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let cell_width = (ui.available_width() - 106.).max(160.) / 3. - 8.;
+            ui.horizontal(|ui| {
+                for text in ["도구", "CLI 실행기", "기록 경로"] {
+                    table_cell(ui, cell_width, 20., caption(text));
+                }
+            });
+            for (index, (client, provider)) in [
+                (Client::Claude, Provider::Claude),
+                (Client::Codex, Provider::Codex),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                ui.separator();
+                ui.horizontal(|ui| {
+                    table_cell(ui, cell_width, 28., semibold(client.label(), 13.));
+                    let (state, color) = match &self.inspection {
+                        Some(info) if info.executables[index].is_some() => ("사용 가능", GREEN),
+                        Some(_) => ("PATH에서 미확인", MUTED),
+                        None => ("확인 중", MUTED),
+                    };
+                    table_cell(ui, cell_width, 28., medium(state, 12.).color(color));
+                    let count = snapshot.map(|snap| {
+                        snap.sources
+                            .iter()
+                            .filter(|s| s.provider == provider)
+                            .count()
+                    });
+                    let sources = match count {
+                        Some(0) => "미연결".to_owned(),
+                        Some(n) => format!("연결됨 · {n}곳"),
+                        None => "확인 중".to_owned(),
+                    };
+                    table_cell(
+                        ui,
+                        cell_width,
+                        28.,
+                        medium(sources, 12.).color(if count.is_some_and(|n| n > 0) {
+                            GREEN
+                        } else {
+                            MUTED
+                        }),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if self.expanded && self.client == client {
+                            ui.label(medium("설정 보는 중", 12.).color(MUTED));
+                        } else if ui
+                            .add_enabled(self.progress.is_none(), Button::new("AI로 설정하기"))
+                            .clicked()
+                        {
+                            if self.client != client {
+                                self.client = client;
+                                self.paths.set_defaults(client);
+                                self.invalidate();
+                                self.inspection = None;
+                                self.inspect(ui.ctx());
+                            }
+                            self.open();
                         }
                     });
                 });
-                ui.label(small("설정을 적용한 뒤 AI 클라이언트를 다시 시작하거나 MCP를 다시 연결하고, 복사한 요청을 보내세요."));
-                if self.progress.is_some() {
-                    ui.label(small("확인하는 중…"));
-                }
-                if let Some(preview) = &self.preview
-                    && show_preview(ui, preview)
+            }
+        });
+        if !self.expanded {
+            return;
+        }
+        ui.add_space(4.);
+        card(PAPER, 16, 12).show(ui, |ui| self.configuration(ui));
+    }
+
+    fn configuration(&mut self, ui: &mut Ui) {
+        ui.set_width(ui.available_width());
+        ui.label(title(format!("{} 연결 설정", self.client.label())));
+        ui.label("AI가 허용한 폴더에서 기록 형식을 확인하고 연결을 제안합니다. 보관은 앱에서 확인한 뒤 시작합니다.");
+        ui.add_enabled_ui(self.progress.is_none(), |ui| {
+            self.show_paths(ui);
+            self.show_roots(ui);
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .add_enabled(self.inspection.is_some(), primary_button("설치 미리보기"))
+                    .clicked()
                 {
-                    self.apply(ui.ctx());
+                    self.request_preview(ui.ctx());
                 }
-                if let Some(report) = &self.report {
-                    ui.label(small(format!(
-                        "클라이언트 설정 {} · 설정 스킬 {}",
-                        apply_status(report.config), apply_status(report.skill)
-                    )));
-                    if let Some(backup) = &report.backup {
-                        ui.label("복원용 설정 백업");
-                        path_label(ui, backup);
-                    }
-                    if let Some(saved) = &report.concurrent_save {
-                        ui.label("다른 프로그램이 저장한 설정의 복구 위치");
-                        path_label(ui, saved);
-                    }
-                    if self.error.is_none() {
-                        ui.colored_label(GREEN, "설정 준비 완료 · 클라이언트 재연결 필요");
-                    }
-                }
-                if let Some(error) = &self.error {
-                    ui.add(Label::new(egui::RichText::new(error).color(RED)).wrap());
+                if ui.button("AI 요청 복사").clicked() {
+                    ui.ctx().copy_text(AI_REQUEST.into());
                 }
             });
+        });
+        ui.label(small("설정을 적용한 뒤 AI 클라이언트를 다시 시작하거나 MCP를 다시 연결하고, 복사한 요청을 보내세요."));
+        if self.progress.is_some() {
+            ui.label(small("확인하는 중…"));
+        }
+        if let Some(preview) = &self.preview
+            && show_preview(ui, preview)
+        {
+            self.apply(ui.ctx());
+        }
+        if let Some(report) = &self.report {
+            ui.label(small(format!(
+                "클라이언트 설정 {} · 설정 스킬 {}",
+                apply_status(report.config),
+                apply_status(report.skill)
+            )));
+            if let Some(backup) = &report.backup {
+                ui.label("복원용 설정 백업");
+                path_label(ui, backup);
+            }
+            if let Some(saved) = &report.concurrent_save {
+                ui.label("다른 프로그램이 저장한 설정의 복구 위치");
+                path_label(ui, saved);
+            }
+            if self.error.is_none() {
+                ui.colored_label(GREEN, "설정 준비 완료 · 클라이언트 재연결 필요");
+            }
+        }
+        if let Some(error) = &self.error {
+            ui.add(Label::new(egui::RichText::new(error).color(RED)).wrap());
+        }
     }
 
     fn show_paths(&mut self, ui: &mut Ui) {
-        let selected = self.client;
         let mut recheck = false;
         ui.horizontal_wrapped(|ui| {
-            for client in [Client::Claude, Client::Codex] {
-                ui.selectable_value(&mut self.client, client, client.label());
-            }
             if ui.button("경로 설정").clicked() {
                 self.edit_paths = !self.edit_paths;
             }
@@ -326,10 +410,6 @@ impl SetupUi {
                 recheck = true;
             }
         });
-        if selected != self.client {
-            self.paths.set_defaults(self.client);
-            recheck = true;
-        }
         if self.edit_paths {
             let previous = self.paths.settings(self.client);
             let homes_changed = path_edit(ui, "Claude Code 기록 홈", &mut self.paths.claude_home)
@@ -362,7 +442,7 @@ impl SetupUi {
             self.inspect(ui.ctx());
         }
         if let Some(inspection) = &self.inspection {
-            if let Some(path) = &inspection.executable {
+            if let Some(path) = &inspection.executables[usize::from(self.client == Client::Codex)] {
                 ui.label(small("PATH에서 클라이언트 실행 파일 확인"));
                 path_label(ui, path);
             } else {
@@ -392,7 +472,7 @@ impl SetupUi {
                             changed = true;
                         }
                         ui.add(
-                            Label::new(small(path.display().to_string()))
+                            Label::new(mono(path.display().to_string()).color(MUTED))
                                 .wrap()
                                 .selectable(true),
                         );
@@ -403,7 +483,7 @@ impl SetupUi {
                             "사용 불가"
                         };
                         ui.add(
-                            Label::new(small(format!("{status} · {}", path.display())))
+                            Label::new(mono(format!("{status} · {}", path.display())).color(MUTED))
                                 .wrap()
                                 .selectable(true),
                         );
@@ -417,6 +497,7 @@ impl SetupUi {
                 changed |= ui
                     .add(
                         TextEdit::singleline(path)
+                            .font(egui::FontId::monospace(12.))
                             .hint_text("추가 탐색 폴더의 절대 경로")
                             .desired_width((ui.available_width() - 69.).clamp(90., 520.)),
                     )
@@ -451,15 +532,30 @@ impl SetupUi {
     }
 }
 
+fn table_cell(ui: &mut Ui, width: f32, height: f32, text: egui::RichText) {
+    ui.allocate_ui_with_layout(
+        egui::vec2(width, height),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            ui.set_width(width);
+            ui.add(Label::new(text).truncate());
+        },
+    );
+}
+
 fn path_edit(ui: &mut Ui, caption: &str, value: &mut String) -> bool {
     ui.label(caption);
-    ui.add(TextEdit::singleline(value).desired_width(ui.available_width().min(600.)))
-        .changed()
+    ui.add(
+        TextEdit::singleline(value)
+            .font(egui::FontId::monospace(12.))
+            .desired_width(ui.available_width().min(600.)),
+    )
+    .changed()
 }
 
 pub(super) fn path_label(ui: &mut Ui, path: &Path) {
     ui.add(
-        Label::new(path.display().to_string())
+        Label::new(mono(path.display().to_string()))
             .wrap()
             .selectable(true),
     );
@@ -475,7 +571,7 @@ fn apply_status(status: Applied) -> &'static str {
 
 fn show_preview(ui: &mut Ui, preview: &InstallPreview) -> bool {
     ui.separator();
-    ui.strong("적용할 설정");
+    ui.label(title("적용할 설정"));
     ui.label("클라이언트 설정 파일");
     path_label(ui, preview.config());
     ui.label(if preview.will_install_skill() {
@@ -490,9 +586,9 @@ fn show_preview(ui: &mut Ui, preview: &InstallPreview) -> bool {
         } else {
             "이미 준비됨"
         };
-        ui.strong(format!("{name} · {state}"));
+        ui.label(semibold(format!("{name} · {state}"), 13.));
         let entry = &preview.entries()[i];
-        ui.add(Label::new(&entry.command).wrap().selectable(true));
+        ui.add(Label::new(mono(&entry.command)).wrap().selectable(true));
         ui.add(
             Label::new(small(
                 serde_json::to_string(&entry.args).unwrap_or_default(),

@@ -5,14 +5,15 @@ mod records;
 mod search;
 mod semantic_search;
 mod setup;
+mod shell;
 mod theme;
 
 use anyhow::Result;
-use eframe::egui::{self, CentralPanel, Context, Key, Panel, RichText, TextEdit, Ui};
+use eframe::egui::{self, CentralPanel, Context, Panel, Ui};
 use my_memory::runtime::{
     Answer, Command, Event, Query, QueryKind, Runtime, SearchMatch, Snapshot,
 };
-use my_memory::{Message, Provider, Session, SessionFilter};
+use my_memory::{Message, Session, SessionFilter};
 use semantic_search::SearchUi;
 use std::{
     collections::BTreeMap,
@@ -295,136 +296,27 @@ impl MemoryApp {
             ("새 기록 대기 중", GREEN)
         }
     }
-    fn bar(&mut self, ui: &mut Ui, compact: bool) {
-        let cmd_f = ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::F));
-        if cmd_f {
-            self.change_view(View::Search);
-            self.focus_search = true;
-        }
-        ui.horizontal_centered(|ui| {
-            ui.strong("My Memory");
-            ui.add_space(8.);
-            let edit = ui.add(
-                TextEdit::singleline(&mut self.text)
-                    .id(search_input_id())
-                    .hint_text("기록에서 검색     ⌘F")
-                    .desired_width(if compact { 170. } else { 285. })
-                    .margin(egui::vec2(9., 6.)),
-            );
-            if self.focus_search {
-                edit.request_focus();
-                self.focus_search = false;
-            }
-            if edit.clicked() || edit.changed() {
-                self.change_view(View::Search);
-            }
-            if edit.changed() {
-                self.search_scope_changed();
-            }
-            if compact {
-                if ui
-                    .selectable_label(self.view == View::Records, "기록")
-                    .clicked()
-                {
-                    self.change_view(View::Records);
-                }
-                if ui
-                    .selectable_label(self.view == View::Connections, "연결")
-                    .clicked()
-                {
-                    self.change_view(View::Connections);
-                }
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let (status, color) = self.status();
-                ui.label(RichText::new(format!("●  {status}")).color(color).size(13.));
-            });
-        });
-    }
-    fn sidebar(&mut self, ui: &mut Ui) {
-        if ui
-            .selectable_label(self.view == View::Records, "기록")
-            .clicked()
-        {
-            self.change_view(View::Records);
-        }
-        if ui
-            .selectable_label(self.view == View::Connections, "연결")
-            .clicked()
-        {
-            self.change_view(View::Connections);
-        }
-        ui.add_space(17.);
-        ui.label(small("도구"));
-        for p in [None, Some(Provider::Claude), Some(Provider::Codex)] {
-            if ui
-                .selectable_label(self.filter.provider == p, p.map_or("모든 도구", provider))
-                .clicked()
-            {
-                self.filter.provider = p;
-                if self.view == View::Connections {
-                    self.change_view(View::Records);
-                }
-                self.filters_changed();
-            }
-        }
-        ui.add_space(17.);
-        ui.label(small("프로젝트 경로"));
-        if ui
-            .selectable_label(self.filter.project.is_none(), "모든 프로젝트")
-            .clicked()
-        {
-            self.filter.project = None;
-            self.filters_changed();
-        }
-        let projects: std::collections::BTreeSet<_> = self
-            .catalog
-            .iter()
-            .filter_map(|s| s.project.as_deref())
-            .collect();
-        let mut project = None;
-        egui::ScrollArea::vertical()
-            .id_salt("sidebar_projects")
-            .max_height((ui.available_height() - 90.).max(60.))
-            .show(ui, |ui| {
-                for p in projects {
-                    if ui
-                        .add(
-                            egui::Button::selectable(self.filter.project.as_deref() == Some(p), p)
-                                .truncate(),
-                        )
-                        .on_hover_text(p)
-                        .clicked()
-                    {
-                        project = Some(p.to_owned());
-                    }
-                }
-            });
-        if let Some(p) = project {
-            self.filter.project = Some(p);
-            self.filters_changed();
-        }
-        ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
-            ui.label(small("창을 닫으면 수집이 종료됩니다."));
-            let n = self.snapshot.as_ref().map_or(0, |s| s.sources.len());
-            ui.strong(format!("소스 {n}곳 연결됨"));
-        });
-    }
 }
 
 impl eframe::App for MemoryApp {
     fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
+        self.shell(ui);
+    }
+}
+
+impl MemoryApp {
+    fn shell(&mut self, ui: &mut Ui) {
         self.listen();
         let width = ui.available_width();
         let compact = width < 940.;
         Panel::top("toolbar")
-            .exact_size(48.)
-            .frame(frame(SIDE, 14, 6))
+            .exact_size(52.)
+            .frame(frame(SIDE, 16, 0))
             .show(ui, |ui| self.bar(ui, compact));
         if let Some(msg) = self.error.clone() {
             Panel::top("error")
                 .resizable(false)
-                .frame(frame(PEACH, 12, 6))
+                .frame(frame(ERROR_BG, 12, 6))
                 .show(ui, |ui| {
                     ui.horizontal_wrapped(|ui| {
                         ui.colored_label(RED, msg);
@@ -436,9 +328,8 @@ impl eframe::App for MemoryApp {
         }
         if !compact {
             Panel::left("sidebar")
-                .default_size(166.)
-                .size_range(145.0..=200.)
-                .resizable(true)
+                .exact_size(224.)
+                .resizable(false)
                 .frame(frame(SIDE, 12, 16))
                 .show(ui, |ui| self.sidebar(ui));
         }
@@ -452,7 +343,7 @@ impl eframe::App for MemoryApp {
             }
             View::Connections => {
                 CentralPanel::default()
-                    .frame(frame(PAPER, 22, 20))
+                    .frame(frame(CANVAS, if compact { 16 } else { 32 }, 20))
                     .show(ui, |ui| self.connections(ui))
                     .inner
             }

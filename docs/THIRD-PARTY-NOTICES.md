@@ -35,3 +35,7 @@ My Memory uses toml_edit 0.25.18+spec-1.1.0 to preserve unrelated Codex TOML con
 ## toml_writer
 
 toml_edit uses toml_writer 1.2.0+spec-1.1.0 for configuration serialization. Copyright (c) Individual contributors. The crate offers MIT OR Apache-2.0; its MIT license is retained at `docs/licenses/toml_writer-1.2.0-LICENSE-MIT.txt` and `Contents/Resources/licenses/toml_writer-1.2.0-LICENSE-MIT.txt`. Package and license checksums are recorded in `docs/research/client-bootstrap-lock.json`.
+
+## IBM Plex fonts
+
+The application embeds IBM Plex Sans KR regular, medium and semibold from `@ibm/plex-sans-kr@1.1.0`, plus IBM Plex Mono regular and medium from `@ibm/plex-mono@2.5.0`. Copyright © 2017 IBM Corp., SIL Open Font License 1.1. The complete notices ship in `resources/fonts/IBMPlexSansKR-LICENSE.txt` and `resources/fonts/IBMPlexMono-LICENSE.txt`, and in the app bundle’s `Contents/Resources/licenses/` directory. Pinned registry provenance, container conversion and asset checksums are recorded in [the font manifest](../resources/fonts/README.md).

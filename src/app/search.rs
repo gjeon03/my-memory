@@ -44,12 +44,13 @@ impl ResultRow<'_> {
             Self::Original(hit) => {
                 let mut line = egui::text::LayoutJob::default();
                 let normal = egui::TextFormat {
-                    font_id: egui::FontId::proportional(16.),
+                    font_id: egui::FontId::proportional(14.),
                     color: INK,
+                    line_height: Some(21.),
                     ..Default::default()
                 };
                 let mark = egui::TextFormat {
-                    background: egui::Color32::from_rgb(255, 211, 175),
+                    background: MATCH,
                     ..normal.clone()
                 };
                 line.append(&hit.excerpt[..hit.highlight.start], 0., normal.clone());
@@ -59,7 +60,14 @@ impl ResultRow<'_> {
                 (&hit.session, hit.role.as_str(), hit.timestamp.as_deref())
             }
             Self::Semantic(hit) => {
-                ui.add(Label::new(egui::RichText::new(&hit.excerpt).size(16.)).wrap());
+                ui.add(
+                    Label::new(
+                        egui::RichText::new(&hit.excerpt)
+                            .size(14.)
+                            .line_height(Some(21.)),
+                    )
+                    .wrap(),
+                );
                 (&hit.session, hit.role.as_str(), hit.timestamp.as_deref())
             }
         };
@@ -207,37 +215,31 @@ impl MemoryApp {
             .max_rect(bounds)
             .layout(egui::Layout::top_down(Align::Min));
         ui.scope_builder(layout, |ui| {
-            frame(PAPER, 16, 15)
-                .stroke(egui::Stroke::new(1., BORDER))
-                .corner_radius(5.)
-                .show(ui, |ui| {
-                    ui.set_min_width(ui.available_width());
-                    ui.horizontal(|ui| {
-                        ui.label(title("검색"));
-                        for (mode, label) in [
-                            (SearchMode::Original, "원문"),
-                            (SearchMode::Semantic, "의미"),
-                        ] {
-                            if ui
-                                .selectable_label(self.search.mode == mode, label)
-                                .clicked()
-                            {
-                                self.change_search_mode(mode);
-                            }
+            card(PAPER, 18, 16).show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label(semibold("검색", 20.));
+                    for (mode, label) in [
+                        (SearchMode::Original, "원문"),
+                        (SearchMode::Semantic, "의미"),
+                    ] {
+                        if chip(ui, self.search.mode == mode, label).clicked() {
+                            self.change_search_mode(mode);
                         }
-                        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                            if ui.small_button("기록으로").clicked() {
-                                self.change_view(View::Records);
-                            }
-                        });
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                        if ui.small_button("기록으로").clicked() {
+                            self.change_view(View::Records);
+                        }
                     });
-                    self.filter_controls(ui);
-                    ui.separator();
-                    ScrollArea::vertical()
-                        .id_salt(("search_results", &self.text, self.search.mode as u8))
-                        .max_height(ui.available_height())
-                        .show(ui, |ui| self.search_content(ui));
                 });
+                self.filter_controls(ui);
+                ui.separator();
+                ScrollArea::vertical()
+                    .id_salt(("search_results", &self.text, self.search.mode as u8))
+                    .max_height(ui.available_height())
+                    .show(ui, |ui| self.search_content(ui));
+            });
         });
     }
 
@@ -336,8 +338,7 @@ impl MemoryApp {
                         changed = true;
                     }
                 }
-                let row = frame(if current { PEACH } else { PAPER }, 9, 8)
-                    .corner_radius(4.)
+                let row = card(if current { PEACH } else { PAPER }, 12, 10)
                     .show(ui, |ui| {
                         ui.set_min_width(ui.available_width());
                         result.render(ui);

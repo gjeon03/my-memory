@@ -17,9 +17,15 @@ pub(super) struct Registration {
     job: Option<Receiver<anyhow::Result<FolderInspection>>>,
     open: bool,
     registering: bool,
+    reveal: bool,
 }
 
 impl Registration {
+    pub(super) fn open_form(&mut self) {
+        self.open = true;
+        self.reveal = true;
+    }
+
     pub(super) fn finish(&mut self, result: Result<(), String>) {
         match result {
             Ok(()) => *self = Self::default(),
@@ -35,48 +41,65 @@ impl MemoryApp {
     pub(super) fn connections(&mut self, ui: &mut Ui) {
         ScrollArea::vertical()
             .id_salt("connection_settings")
+            .animated(!self.registration.reveal)
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                ui.set_max_width(ui.available_width().min(940.));
-                ui.label(title("연결"));
-                self.setup.show(ui);
-                ui.separator();
+                ui.set_width(ui.available_width());
+                self.setup.show(ui, self.snapshot.as_ref());
+                ui.add_space(14.);
+                ui.horizontal(|ui| {
+                    ui.label(semibold("기록 경로", 20.));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("직접 폴더 연결").clicked() {
+                            self.registration.open = !self.registration.open;
+                        }
+                        if self
+                            .snapshot
+                            .as_ref()
+                            .is_some_and(|s| !s.sources.is_empty())
+                            && ui.button("다시 수집").clicked()
+                        {
+                            self.command(Command::Rescan);
+                        }
+                    });
+                });
+                ui.label(
+                    egui::RichText::new(
+                        "원본 파일은 읽기만 합니다. 수집한 대화는 로컬 보관소에 따로 남습니다.",
+                    )
+                    .color(SECONDARY),
+                );
+                if self.registration.open {
+                    let form = ui.scope(|ui| self.registration_form(ui));
+                    if std::mem::take(&mut self.registration.reveal) {
+                        form.response.scroll_to_me_animation(
+                            Some(egui::Align::Center),
+                            egui::style::ScrollAnimation::none(),
+                        );
+                    }
+                }
+                self.connected_sources(ui);
+                ui.add_space(14.);
                 if let Some(command) = pending_requests(ui, self.snapshot.as_ref()) {
                     self.command(command);
                 }
-                ui.separator();
-                self.connected_sources(ui);
-                ui.separator();
-                ui.horizontal_wrapped(|ui| {
-                    if ui.button("직접 폴더 연결").clicked() {
-                        self.registration.open = !self.registration.open;
-                    }
-                    if self.registration.open {
-                        ui.label(small("폴더를 확인해 지원되는 기록 형식을 찾습니다."));
-                    }
+                ui.add_space(14.);
+                card(PAPER, 16, 10).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    egui::CollapsingHeader::new(medium("읽기 전용 MCP 설정", 13.))
+                        .show(ui, |ui| self.setup.manual(ui));
                 });
-                if self.registration.open {
-                    self.registration_form(ui);
-                }
-                ui.separator();
-                self.setup.manual(ui);
             });
     }
 
     fn connected_sources(&mut self, ui: &mut Ui) {
-        ui.horizontal_wrapped(|ui| {
-            ui.label(title("연결된 기록"));
-            if ui.button("다시 수집").clicked() {
-                self.command(Command::Rescan);
-            }
-        });
-        ui.label(small(
-            "등록한 폴더의 대화를 로컬에 보관합니다. 창을 닫으면 수집이 종료됩니다.",
-        ));
         let mut command = None;
         if let Some(snap) = &self.snapshot {
             if snap.sources.is_empty() {
-                ui.label("아직 연결된 기록 폴더가 없습니다.");
+                card(PAPER, 16, 14).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(small("아직 연결된 기록 폴더가 없습니다."));
+                });
             }
             for source in &snap.sources {
                 if source_card(ui, snap, source) {
@@ -111,14 +134,14 @@ impl MemoryApp {
             }
         }
         let mut command = None;
-        frame(CANVAS, 12, 12).corner_radius(5.).show(ui, |ui| {
+        card(PAPER, 16, 12).show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             if let Some(Ok(FolderInspection {
                 report: probe,
                 candidate: Some(candidate),
             })) = &form.result
             {
-                ui.strong("이 폴더의 기록을 보관할까요?");
+                ui.label(title("이 폴더의 기록을 보관할까요?"));
                 show_probe(ui, probe);
                 ui.label(small(
                     "이 폴더와 하위 폴더의 지원되는 JSONL 대화를 읽습니다.",
@@ -142,6 +165,7 @@ impl MemoryApp {
                     if ui
                         .add(
                             TextEdit::singleline(&mut form.path)
+                                .font(egui::FontId::monospace(12.))
                                 .id_salt("direct_source_path")
                                 .hint_text("폴더의 절대 경로")
                                 .desired_width((ui.available_width() - 120.).clamp(100., 600.)),
@@ -213,7 +237,7 @@ impl MemoryApp {
 
 fn show_probe(ui: &mut Ui, probe: &Probe) {
     if let Some(detected) = probe.provider {
-        ui.strong(provider(detected));
+        ui.label(semibold(provider(detected), 13.));
     }
     setup::path_label(ui, &probe.path);
     let status = match probe.status {
@@ -252,83 +276,106 @@ fn pending_requests(ui: &mut Ui, snapshot: Option<&Snapshot>) -> Option<Command>
     let snapshot = snapshot?;
     let mut command = None;
     if snapshot.source_requests.is_empty() {
-        ui.label("확인할 연결 요청이 없습니다.");
+        ui.label(small("확인할 연결 요청이 없습니다."));
     }
     for error in &snapshot.setup_errors {
         ui.add(Label::new(egui::RichText::new(error).color(RED)).wrap());
     }
     for request in &snapshot.source_requests {
-        frame(CANVAS, 12, 11)
-            .stroke(egui::Stroke::new(1., BORDER))
-            .corner_radius(5.)
-            .show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
-                ui.strong(provider(request.provider));
-                setup::path_label(ui, &request.path);
-                ui.label(small(
-                    "이 폴더와 하위 폴더의 지원되는 JSONL 대화를 읽습니다.",
-                ));
-                ui.horizontal_wrapped(|ui| {
-                    let accept = if primary(ui, "확인하고 연결").clicked() {
-                        Some(true)
-                    } else if ui.button("거절").clicked() {
-                        Some(false)
-                    } else {
-                        None
-                    };
-                    if let Some(accept) = accept {
-                        command = Some(Command::ReviewSourceRequest {
-                            id: request.id.clone(),
-                            accept,
-                        });
-                    }
-                });
+        card(PAPER, 16, 12).show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.label(semibold(provider(request.provider), 13.));
+            setup::path_label(ui, &request.path);
+            ui.label(small(
+                "이 폴더와 하위 폴더의 지원되는 JSONL 대화를 읽습니다.",
+            ));
+            ui.horizontal_wrapped(|ui| {
+                let accept = if primary(ui, "확인하고 연결").clicked() {
+                    Some(true)
+                } else if ui.button("거절").clicked() {
+                    Some(false)
+                } else {
+                    None
+                };
+                if let Some(accept) = accept {
+                    command = Some(Command::ReviewSourceRequest {
+                        id: request.id.clone(),
+                        accept,
+                    });
+                }
             });
+        });
     }
     command
 }
 
 fn source_card(ui: &mut Ui, snap: &Snapshot, source: &Source) -> bool {
     let mut toggle = false;
-    frame(CANVAS, 12, 11)
-        .stroke(egui::Stroke::new(1., BORDER))
-        .corner_radius(5.)
-        .show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            let watch_error = snap.watch_errors.get(&source.path);
-            ui.horizontal_wrapped(|ui| {
-                ui.strong(provider(source.provider));
-                let (text, color) = if !source.enabled {
-                    ("일시정지", MUTED)
-                } else if source.error.is_some() {
-                    ("수집 오류", RED)
-                } else if watch_error.is_some() {
-                    ("변경 감지 확인 필요", RED)
-                } else {
-                    ("변경 감지 중", GREEN)
-                };
-                ui.colored_label(color, text);
-                let label = if source.enabled {
+    let watch_error = snap.watch_errors.get(&source.path);
+    let (text, color) = if !source.enabled {
+        ("일시정지", MUTED)
+    } else if source.error.is_some() {
+        ("수집 오류", RED)
+    } else if watch_error.is_some() {
+        ("변경 감지 확인 필요", RED)
+    } else if snap.watching.contains(&source.path) {
+        ("새 기록 대기 중", GREEN)
+    } else {
+        ("변경 감지 대기", MUTED)
+    };
+    let report = snap.reports.get(&source.id);
+    let path = source.path.display().to_string();
+    let mut details = egui::collapsing_header::CollapsingState::load_with_default_open(
+        ui.ctx(),
+        ui.make_persistent_id(("source_details", source.id)),
+        false,
+    );
+    card(if color == RED { ERROR_BG } else { PAPER }, 16, 9).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal(|ui| {
+            let path_width = (ui.available_width() - 242.).max(100.);
+            ui.allocate_ui_with_layout(
+                egui::vec2(path_width, 36.),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    ui.set_width(path_width);
+                    ui.spacing_mut().item_spacing.y = 2.;
+                    ui.add(Label::new(mono_medium(&path, 12.)).truncate())
+                        .on_hover_text(&path);
+                    ui.label(small(provider(source.provider)));
+                },
+            );
+            ui.label(medium(text, 12.).color(color));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let action = if source.enabled {
                     "일시정지"
                 } else {
                     "수집 재개"
                 };
-                toggle = ui.small_button(label).clicked();
+                toggle = ui.button(action).clicked();
+                if ui
+                    .button(if details.is_open() {
+                        "상세 접기"
+                    } else {
+                        "상세"
+                    })
+                    .clicked()
+                {
+                    details.toggle(ui);
+                }
             });
-            ui.add(
-                Label::new(source.path.display().to_string())
-                    .wrap()
-                    .selectable(true),
-            );
+        });
+        if report.is_some_and(|report| report.interrupted) {
+            ui.colored_label(ORANGE, "수집 중단 · 완료한 파일까지 반영됨");
+        }
+        details.show_body_unindented(ui, |ui| {
+            setup::path_label(ui, &source.path);
             ui.label(small(format!(
                 "보관 세션 {}개 · 최근 수집 {}",
                 source.session_count,
                 source.last_success.as_deref().unwrap_or("없음")
             )));
-            if let Some(report) = snap.reports.get(&source.id) {
-                if report.interrupted {
-                    ui.colored_label(ORANGE, "수집 중단 · 완료한 파일까지 반영됨");
-                }
+            if let Some(report) = report {
                 ui.label(small(format!(
                     "파일 {}개 확인 · {}개 읽음 · 새 발언 {}개 · 미완성 파일 {}개",
                     report.files_seen,
@@ -337,15 +384,15 @@ fn source_card(ui: &mut Ui, snap: &Snapshot, source: &Source) -> bool {
                     report.pending_files
                 )));
             }
-            if let Some(error) = &source.error {
-                ui.add(Label::new(egui::RichText::new(error).color(RED)).wrap());
-            }
-            if let Some(error) = watch_error {
-                ui.add(
-                    Label::new(egui::RichText::new(format!("변경 감지 · {error}")).color(RED))
-                        .wrap(),
-                );
-            }
         });
+        if let Some(error) = &source.error {
+            ui.add(Label::new(egui::RichText::new(error).color(RED)).wrap());
+        }
+        if let Some(error) = watch_error {
+            ui.add(
+                Label::new(egui::RichText::new(format!("변경 감지 · {error}")).color(RED)).wrap(),
+            );
+        }
+    });
     toggle
 }
