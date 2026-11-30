@@ -4,7 +4,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, TransactionBehavior, params};
 
 use crate::Provider;
 
@@ -128,18 +128,6 @@ impl Archive {
             |r| r.get(0),
         )?;
         Ok(id)
-    }
-
-    pub(crate) fn source_id_at(&self, provider: Provider, path: &Path) -> Result<Option<i64>> {
-        let path = path.to_str().context("invalid source path")?;
-        Ok(self
-            .db
-            .query_row(
-                "SELECT id FROM source WHERE provider=? AND path=?",
-                params![provider.as_str(), path],
-                |row| row.get(0),
-            )
-            .optional()?)
     }
 
     pub fn set_source_enabled(&mut self, id: i64, enabled: bool) -> Result<()> {

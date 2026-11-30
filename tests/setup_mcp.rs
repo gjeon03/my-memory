@@ -229,13 +229,21 @@ fn recover_both_approval_crash_windows_without_another_confirmation() -> Result<
         let file = inbox.path().join(format!("{}.json", req.id));
         let mut record: Value = serde_json::from_slice(&fs::read(&file)?)?;
         record["state"] = json!({"state":"approved"});
-        fs::write(file, serde_json::to_vec(&record)?)?;
         if name == "registered" {
-            db.add_source(my_memory::Provider::Claude, &child)?;
+            let registered = inbox.resolve(&req.id, true, &mut db)?;
+            assert!(registered.source_id.is_some());
+            fs::rename(
+                inbox
+                    .path()
+                    .join("finished")
+                    .join(file.file_name().unwrap()),
+                &file,
+            )?;
             // Registration succeeded before the app stopped. Later collection
             // can independently fail without undoing registration.
             fs::write(transcript, "{\"unrecognized\":true}\n")?;
         }
+        fs::write(file, serde_json::to_vec(&record)?)?;
         ids.push(req.id);
     }
     drop(db);
@@ -332,4 +340,184 @@ fn candidate_reprobe_and_strict_request_records_fail_closed() -> Result<()> {
     assert_eq!(fs::read(&other)?, original);
     assert!(db.sources()?.is_empty());
     cli.finish_clean()
+}
+
+#[test]
+fn interrupted_setup_registration_never_collects_a_replaced_directory() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let base = temp.path().canonicalize()?;
+    let data = base.join("db");
+    let root = base.join("allowed");
+    let replaced = root.join("created-by-setup");
+    let independent = root.join("independent");
+    fs::create_dir_all(&replaced)?;
+    fs::create_dir_all(&independent)?;
+    for path in [&replaced, &independent] {
+        fs::write(path.join("session.jsonl"), FORMAT)?;
+    }
+    let scope = Discovery::new(std::slice::from_ref(&root), &data, None)?;
+    let mut db = Archive::open(&data)?;
+    let existing = db.add_source(my_memory::Provider::Claude, &independent)?;
+    let inbox = Inbox::open(&data, None)?;
+    let mut ids = Vec::new();
+    for (path, marker) in [
+        (&replaced, "replacement must stay outside archive"),
+        (&independent, "independent source recovered"),
+    ] {
+        let req = inbox.propose(&scope, path)?;
+        let active = inbox.path().join(format!("{}.json", req.id));
+        let mut intent: Value = serde_json::from_slice(&fs::read(&active)?)?;
+        intent["state"] = json!({"state":"approved"});
+        // Recreate the exact disk boundary: committed registration with only
+        // the already validated approval intent persisted in the inbox.
+        let registered = inbox.resolve(&req.id, true, &mut db)?;
+        assert!(registered.source_id.is_some());
+        fs::rename(
+            inbox
+                .path()
+                .join("finished")
+                .join(active.file_name().unwrap()),
+            &active,
+        )?;
+        fs::write(&active, serde_json::to_vec(&intent)?)?;
+        fs::rename(path, base.join(path.file_name().unwrap()))?;
+        fs::create_dir(path)?;
+        fs::write(
+            path.join("new.jsonl"),
+            FORMAT.replace("synthetic local message", marker),
+        )?;
+        ids.push(req.id);
+    }
+    drop(db);
+    let runtime = Runtime::start(&data, || {})?;
+    snapshot(&runtime, |s| {
+        s.sources.len() == 2
+            && s.watch_errors.contains_key(&replaced)
+            && !s.watching.contains(&replaced)
+            && s.sources
+                .iter()
+                .any(|s| s.id == existing && s.session_count == 1)
+    })?;
+    let reader = Archive::open_read_only(&data)?;
+    for id in &ids {
+        assert_eq!(
+            inbox.status(id)?.status,
+            my_memory::setup::RequestStatus::Failed
+        );
+    }
+    assert!(
+        reader
+            .search(
+                "replacement must stay outside archive",
+                &SessionFilter::default(),
+                3
+            )?
+            .is_empty()
+    );
+    assert_eq!(
+        reader
+            .search("independent source recovered", &SessionFilter::default(), 3)?
+            .len(),
+        1
+    );
+    Ok(())
+}
+
+#[test]
+fn unknown_state_fields_never_trigger_approval_recovery() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let base = temp.path().canonicalize()?;
+    let data = base.join("db");
+    let root = base.join("allowed");
+    fs::create_dir_all(&root)?;
+    drop(Archive::open(&data)?);
+    let scope = Discovery::new(std::slice::from_ref(&root), &data, None)?;
+    let inbox = Inbox::open(&data, None)?;
+    let mut records = Vec::new();
+    for state in ["pending", "approved", "rejected"] {
+        let child = root.join(state);
+        fs::create_dir(&child)?;
+        fs::write(child.join("session.jsonl"), FORMAT)?;
+        let req = inbox.propose(&scope, &child)?;
+        let file = inbox.path().join(format!("{}.json", req.id));
+        let mut record: Value = serde_json::from_slice(&fs::read(&file)?)?;
+        record["state"] = json!({"state":state,"unexpected":true});
+        records.push((file, req.id, record));
+    }
+    for (file, _, record) in &records {
+        fs::write(file, serde_json::to_vec(record)?)?;
+    }
+    let runtime = Runtime::start(&data, || {})?;
+    snapshot(&runtime, |_| true)?;
+    let (requests, errors) = inbox.list()?;
+    assert_eq!(errors.len(), 3);
+    assert!(requests.is_empty());
+    for (_, id, _) in &records {
+        assert!(inbox.status(id).is_err());
+    }
+    assert!(Archive::open_read_only(&data)?.sources()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn later_confirmation_rebinds_only_its_owned_source_and_preserves_pause() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let base = temp.path().canonicalize()?;
+    let data = base.join("db");
+    let root = base.join("allowed");
+    let path = root.join("sessions");
+    let original = base.join("original");
+    let replacement = base.join("replacement");
+    fs::create_dir_all(&path)?;
+    fs::write(path.join("a.jsonl"), FORMAT)?;
+    let scope = Discovery::new(std::slice::from_ref(&root), &data, None)?;
+    let mut db = Archive::open(&data)?;
+    let inbox = Inbox::open(&data, None)?;
+    let old = inbox.propose(&scope, &path)?;
+    let file = format!("{}.json", old.id);
+    let active = inbox.path().join(&file);
+    let finished = inbox.path().join("finished").join(&file);
+    let mut stale: Value = serde_json::from_slice(&fs::read(&active)?)?;
+    stale["state"] = json!({"state":"approved"});
+    let id = inbox.resolve(&old.id, true, &mut db)?.source_id.unwrap();
+    db.set_source_enabled(id, false)?;
+    fs::rename(&path, &original)?;
+    fs::create_dir(&path)?;
+    fs::write(
+        path.join("b.jsonl"),
+        FORMAT.replace("synthetic local message", "freshly approved directory"),
+    )?;
+    let new = inbox.propose(&scope, &path)?;
+    assert_eq!(inbox.resolve(&new.id, true, &mut db)?.source_id, Some(id));
+    assert!(!db.sources()?[0].enabled);
+
+    // An old approved intent cannot replace the newer receipt, even when the old
+    // physical directory has returned and independently passes content validation.
+    fs::rename(&path, &replacement)?;
+    fs::rename(&original, &path)?;
+    fs::rename(finished, &active)?;
+    fs::write(&active, serde_json::to_vec(&stale)?)?;
+    drop(db);
+    let app = Runtime::start(&data, || {})?;
+    snapshot(&app, |s| s.sources.len() == 1 && !s.sources[0].enabled)?;
+    assert_eq!(
+        inbox.status(&old.id)?.status,
+        my_memory::setup::RequestStatus::Failed
+    );
+    assert_eq!(
+        inbox.status(&new.id)?.status,
+        my_memory::setup::RequestStatus::Connected
+    );
+    drop(app);
+    fs::rename(&path, &original)?;
+    fs::rename(&replacement, &path)?;
+    let mut db = Archive::open(&data)?;
+    db.set_source_enabled(id, true)?;
+    assert!(db.collect(id, false)?.errors.is_empty());
+    assert_eq!(
+        db.search("freshly approved directory", &SessionFilter::default(), 1)?
+            .len(),
+        1
+    );
+    Ok(())
 }

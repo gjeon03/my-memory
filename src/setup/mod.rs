@@ -1,4 +1,5 @@
 mod files;
+mod registration;
 mod server;
 
 pub use server::serve;
@@ -33,11 +34,18 @@ pub struct SourceRequest {
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
 enum State {
-    Pending,
-    Approved,
-    Connected { source_id: i64 },
-    Rejected,
-    Failed { reason: Failure },
+    Pending {},
+    Approved {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        previous_request_id: Option<String>,
+    },
+    Connected {
+        source_id: i64,
+    },
+    Rejected {},
+    Failed {
+        reason: Failure,
+    },
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
@@ -72,8 +80,10 @@ struct Record {
 impl Record {
     fn view(&self) -> SourceRequest {
         let (status, source_id, error) = match self.state {
-            State::Pending | State::Approved => (RequestStatus::PendingConfirmation, None, None),
-            State::Rejected => (RequestStatus::Rejected, None, None),
+            State::Pending {} | State::Approved { .. } => {
+                (RequestStatus::PendingConfirmation, None, None)
+            }
+            State::Rejected {} => (RequestStatus::Rejected, None, None),
             State::Connected { source_id } => (RequestStatus::Connected, Some(source_id), None),
             State::Failed { reason } => {
                 (RequestStatus::Failed, None, Some(reason.message().into()))
@@ -117,6 +127,15 @@ impl Inbox {
             record.version == 1 && record.id == id && valid_id(id),
             "invalid request version or identity"
         );
+        if let State::Approved {
+            previous_request_id: Some(ref previous),
+        } = record.state
+        {
+            ensure!(
+                valid_id(previous) && previous != &record.id,
+                "invalid previous approval id"
+            );
+        }
         crate::sources::check_path(&record.candidate.root)?;
         crate::sources::check_path(&record.candidate.path)?;
         ensure!(
@@ -153,7 +172,7 @@ impl Inbox {
         Ok((
             records
                 .iter()
-                .filter(|r| matches!(r.state, State::Pending))
+                .filter(|r| matches!(r.state, State::Pending {}))
                 .map(Record::view)
                 .collect(),
             errors,
@@ -171,7 +190,7 @@ impl Inbox {
         let (records, errors) = self.active()?;
         let pending: Vec<_> = records
             .iter()
-            .filter(|r| matches!(r.state, State::Pending | State::Approved))
+            .filter(|r| matches!(r.state, State::Pending {} | State::Approved { .. }))
             .collect();
         if let Some(record) = pending.iter().find(|r| {
             r.candidate.path == candidate.path
@@ -188,7 +207,7 @@ impl Inbox {
             version: 1,
             id: random_id()?,
             candidate: candidate.clone(),
-            state: State::Pending,
+            state: State::Pending {},
         };
         self.save(&record)?;
         Ok(record.view())
@@ -197,23 +216,25 @@ impl Inbox {
     pub fn resolve(&self, id: &str, accept: bool, archive: &mut Archive) -> Result<SourceRequest> {
         let _lock = self.files.lock()?;
         let mut record = self.read(id)?;
-        let pending = matches!(record.state, State::Pending);
+        let pending = matches!(record.state, State::Pending {});
         if pending {
             record.state = if !accept {
-                State::Rejected
+                State::Rejected {}
             } else if record
                 .candidate
                 .verify(&self.archive, self.home.as_deref())
                 .is_ok()
             {
-                State::Approved
+                State::Approved {
+                    previous_request_id: archive.setup_owner(&record.candidate)?,
+                }
             } else {
                 State::Failed {
                     reason: Failure::Validation,
                 }
             };
             self.save(&record)?;
-        } else if !matches!(record.state, State::Approved) {
+        } else if !matches!(record.state, State::Approved { .. }) {
             return Ok(record.view());
         }
         self.complete(&mut record, archive, pending)?;
@@ -226,13 +247,16 @@ impl Inbox {
         archive: &mut Archive,
         freshly_reviewed: bool,
     ) -> Result<()> {
-        if matches!(record.state, State::Approved) {
+        if let State::Approved {
+            ref previous_request_id,
+        } = record.state
+        {
             let candidate = &record.candidate;
             // A crash after the SQLite commit leaves a durable approved request.
             // Collection may already have changed the original sampling budget.
             // Recover its source ID by the registered key after checking identity.
-            let registered = archive.source_id_at(candidate.provider, &candidate.path)?;
-            let validation = if freshly_reviewed || registered.is_some() {
+            let owner = archive.setup_owner(candidate)?;
+            let validation = if freshly_reviewed || owner.as_ref() == Some(&record.id) {
                 candidate
                     .validate_scope(&self.archive, self.home.as_deref())
                     .and_then(|()| candidate.check_identity())
@@ -243,10 +267,12 @@ impl Inbox {
                 State::Failed {
                     reason: Failure::Validation,
                 }
-            } else if let Some(source_id) = registered {
-                State::Connected { source_id }
             } else {
-                match candidate.register(archive) {
+                match archive.register_approved(
+                    &record.id,
+                    previous_request_id.as_deref(),
+                    candidate,
+                ) {
                     Ok(source_id) => State::Connected { source_id },
                     Err(_) => State::Failed {
                         reason: Failure::Registration,
@@ -266,7 +292,7 @@ impl Inbox {
         let (records, mut errors) = self.active()?;
         let mut requests = Vec::new();
         for mut record in records {
-            if matches!(record.state, State::Pending) {
+            if matches!(record.state, State::Pending {}) {
                 requests.push(record.view());
             } else if self.complete(&mut record, archive, false).is_err() {
                 errors.push(format!("연결 요청 복구 필요 · {}", record.id));

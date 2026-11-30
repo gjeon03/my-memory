@@ -378,17 +378,22 @@ impl Collector {
         })
     }
 
-    fn update_watches(&mut self, active: &HashSet<PathBuf>) -> BTreeMap<PathBuf, String> {
+    fn update_watches(&mut self, sources: &[Source]) -> BTreeMap<PathBuf, String> {
         let mut errors = BTreeMap::new();
         let identity = |path: &Path| -> Result<(u64, u64)> {
             let metadata = crate::ingest::open_root(path)?.metadata()?;
             Ok((metadata.dev(), metadata.ino()))
         };
         let mut desired = HashMap::new();
-        for path in active {
-            match identity(path) {
-                Ok(id) => {
-                    desired.insert(path.clone(), id);
+        for source in sources.iter().filter(|s| s.enabled) {
+            let path = &source.path;
+            match self
+                .archive
+                .open_collection_root(source)
+                .and_then(|dir| Ok(dir.metadata()?))
+            {
+                Ok(meta) => {
+                    desired.insert(path.clone(), (meta.dev(), meta.ino()));
                 }
                 Err(e) => {
                     errors.insert(path.clone(), format!("폴더 경로 확인 필요 · {e:#}"));
@@ -588,12 +593,7 @@ impl Collector {
 
     fn reconcile(&mut self, force: bool) -> Result<Snapshot> {
         let sources = self.archive.sources()?;
-        let active: HashSet<_> = sources
-            .iter()
-            .filter(|s| s.enabled)
-            .map(|s| s.path.clone())
-            .collect();
-        let watch_errors = self.update_watches(&active);
+        let watch_errors = self.update_watches(&sources);
         let mut failures = HashMap::new();
         for source in sources.iter().filter(|s| s.enabled) {
             if self.control.interrupted() {

@@ -86,7 +86,7 @@ impl Archive {
             report.interrupted = true;
             return Ok(report);
         }
-        let scanned = open_root(&source.path).and_then(|dir| {
+        let scanned = self.open_collection_root(&source).and_then(|dir| {
             self.scan_dir(
                 &dir,
                 Path::new(""),

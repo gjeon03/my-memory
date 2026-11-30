@@ -153,7 +153,7 @@ pub(crate) struct Candidate {
 }
 
 impl Candidate {
-    fn open(&self) -> Result<File> {
+    pub(crate) fn open(&self) -> Result<File> {
         ensure!(
             self.path.starts_with(&self.root),
             "candidate is outside the approved root"
