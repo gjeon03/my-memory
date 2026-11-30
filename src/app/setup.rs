@@ -1,3 +1,5 @@
+mod search;
+
 use super::{mcp_connection::McpConnection, theme::*};
 use eframe::egui::{self, Button, Context, Label, TextEdit, Ui};
 use my_memory::bootstrap::{
@@ -42,6 +44,18 @@ struct Paths {
 }
 
 impl Paths {
+    fn default_roots(&self) -> [PathBuf; 3] {
+        bootstrap::default_roots(Path::new(&self.claude_home), Path::new(&self.codex_home))
+    }
+
+    fn extra_roots(&self) -> Vec<PathBuf> {
+        self.extra
+            .iter()
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from)
+            .collect()
+    }
+
     fn settings(&self, client: Client) -> (PathBuf, PathBuf) {
         client.settings(
             &self.home,
@@ -66,6 +80,7 @@ struct Inspection {
 
 enum Outcome {
     Inspected(Inspection),
+    Searched(anyhow::Result<my_memory::sources::SearchReport>),
     Previewed(Box<anyhow::Result<InstallPreview>>),
     Applied(InstallReport, Option<String>),
 }
@@ -76,6 +91,7 @@ pub(super) struct SetupUi {
     expanded: bool,
     edit_paths: bool,
     inspect_needed: bool,
+    search: search::SearchUi,
     inspection: Option<Inspection>,
     preview: Option<InstallPreview>,
     progress: Option<Receiver<Outcome>>,
@@ -130,6 +146,7 @@ impl SetupUi {
             expanded: false,
             edit_paths: false,
             inspect_needed: true,
+            search: search::SearchUi::default(),
             inspection: None,
             preview: None,
             progress: None,
@@ -156,20 +173,21 @@ impl SetupUi {
         self.inspect_needed = false;
         self.error = None;
         self.launch(ctx, move || {
-            let archive = paths.archive.canonicalize().unwrap_or(paths.archive);
+            let archive = paths
+                .archive
+                .canonicalize()
+                .unwrap_or_else(|_| paths.archive.clone());
             let home = paths.home.is_absolute().then_some(paths.home.as_path());
-            let roots = bootstrap::default_roots(
-                Path::new(&paths.claude_home),
-                Path::new(&paths.codex_home),
-            )
-            .into_iter()
-            .map(|path| {
-                let status = bootstrap::root_status(&path, &archive, home);
-                (path, status)
-            })
-            .collect();
-            let executables =
-                [Client::Claude, Client::Codex].map(|client| client.executable(&paths.search_path));
+            let roots = paths
+                .default_roots()
+                .into_iter()
+                .map(|path| {
+                    let status = bootstrap::root_status(&path, &archive, home);
+                    (path, status)
+                })
+                .collect();
+            let executables = [Client::Claude, Client::Codex]
+                .map(|client| client.executable_with_home(&paths.search_path, home));
             let manual = McpConnection::inspect(paths.mcp, &archive);
             Outcome::Inspected(Inspection {
                 executables,
@@ -187,13 +205,21 @@ impl SetupUi {
             return;
         }
         self.progress = None;
+        self.search.running = false;
         match result {
             Ok(Outcome::Inspected(inspection)) => self.inspection = Some(inspection),
+            Ok(Outcome::Searched(result)) => match result {
+                Ok(report) => self.search.report = Some(report),
+                Err(error) => self.error = Some(error.to_string()),
+            },
             Ok(Outcome::Previewed(result)) => match *result {
                 Ok(preview) => self.preview = Some(preview),
                 Err(error) => self.error = Some(error.to_string()),
             },
             Ok(Outcome::Applied(report, error)) => {
+                if error.is_none() {
+                    self.search.mcp_scope_changed = false;
+                }
                 self.report = Some(report);
                 self.error = error;
             }
@@ -210,6 +236,12 @@ impl SetupUi {
         self.error = None;
     }
 
+    fn scope_changed(&mut self) {
+        self.invalidate();
+        self.search.reset_scope();
+        self.search.mcp_scope_changed = true;
+    }
+
     fn request_preview(&mut self, ctx: &Context) {
         self.invalidate();
         let Some(inspection) = &self.inspection else {
@@ -219,36 +251,40 @@ impl SetupUi {
             self.error = Some("앱과 같은 폴더의 MCP 실행 파일을 확인하세요.".into());
             return;
         };
-        let mut roots: Vec<_> = inspection
-            .roots
-            .iter()
-            .filter(|(path, status)| {
-                *status == RootStatus::Available && !self.paths.excluded.contains(path)
-            })
-            .map(|(path, _)| path.clone())
-            .collect();
-        roots.extend(
-            self.paths
-                .extra
-                .iter()
-                .filter(|path| !path.is_empty())
-                .map(PathBuf::from),
-        );
-        if roots.is_empty() {
-            self.error = Some("사용 가능한 기본 폴더가 없습니다. 탐색 폴더를 추가하세요.".into());
-            return;
-        }
-        let spec = InstallSpec {
-            client: self.client,
-            home: self.paths.home.clone(),
-            config: PathBuf::from(&self.paths.config),
-            skills: PathBuf::from(&self.paths.skills),
-            mcp_executable,
-            archive: inspection.archive.clone(),
-            roots,
-        };
+        let paths = self.paths.clone();
+        let client = self.client;
+        let archive = inspection.archive.clone();
         self.launch(ctx, move || {
-            Outcome::Previewed(Box::new(bootstrap::preview(spec)))
+            let result = (|| {
+                let home = paths.home.is_absolute().then_some(paths.home.as_path());
+                let mut roots: Vec<_> = paths
+                    .default_roots()
+                    .into_iter()
+                    .filter(|path| {
+                        !paths.excluded.contains(path)
+                            && bootstrap::root_status(path, &archive, home) == RootStatus::Available
+                    })
+                    .collect();
+                roots.extend(paths.extra_roots());
+                anyhow::ensure!(
+                    !roots.is_empty(),
+                    "사용 가능한 기본 폴더가 없습니다. 탐색 폴더를 추가하세요."
+                );
+                let excluded = paths.excluded.iter().cloned().collect::<Vec<_>>();
+                bootstrap::preview_with_exclusions(
+                    InstallSpec {
+                        client,
+                        home: paths.home,
+                        config: PathBuf::from(paths.config),
+                        skills: PathBuf::from(paths.skills),
+                        mcp_executable,
+                        archive,
+                        roots,
+                    },
+                    &excluded,
+                )
+            })();
+            Outcome::Previewed(Box::new(result))
         });
     }
 
@@ -265,7 +301,7 @@ impl SetupUi {
         self.expanded = true;
     }
 
-    pub(super) fn show(&mut self, ui: &mut Ui, snapshot: Option<&Snapshot>) {
+    pub(super) fn show(&mut self, ui: &mut Ui, snapshot: Option<&Snapshot>) -> Option<PathBuf> {
         self.poll();
         if self.inspect_needed && self.progress.is_none() {
             self.inspect(ui.ctx());
@@ -298,7 +334,7 @@ impl SetupUi {
                     table_cell(ui, cell_width, 28., semibold(client.label(), 13.));
                     let (state, color) = match &self.inspection {
                         Some(info) if info.executables[index].is_some() => ("사용 가능", GREEN),
-                        Some(_) => ("PATH에서 미확인", MUTED),
+                        Some(_) => ("설치 경로 미확인", MUTED),
                         None if self.progress.is_some() => ("확인 중", MUTED),
                         None if self.error.is_some() => ("확인 실패", RED),
                         None => ("확인 필요", MUTED),
@@ -349,12 +385,14 @@ impl SetupUi {
             ui.add_space(4.);
             card(PAPER, 16, 12).show(ui, |ui| self.configuration(ui));
         }
+        let selected = self.show_search(ui, snapshot);
         if let Some(error) = &self.error {
             ui.add(Label::new(egui::RichText::new(error).color(RED)).wrap());
-            if !self.expanded && ui.button("경로 다시 확인").clicked() {
+            if !self.expanded && ui.button("기본 경로 확인").clicked() {
                 self.inspect(ui.ctx());
             }
         }
+        selected
     }
 
     fn configuration(&mut self, ui: &mut Ui) {
@@ -411,7 +449,7 @@ impl SetupUi {
             if ui.button("경로 설정").clicked() {
                 self.edit_paths = !self.edit_paths;
             }
-            if ui.button("경로 다시 확인").clicked() {
+            if ui.button("기본 경로 확인").clicked() {
                 recheck = true;
             }
         });
@@ -427,8 +465,9 @@ impl SetupUi {
                 if self.paths.skills == previous.1.to_string_lossy() {
                     self.paths.skills = skills.to_string_lossy().into_owned();
                 }
-                self.invalidate();
+                self.scope_changed();
                 self.inspection = None;
+                self.inspect_needed = true;
             }
             if path_edit(ui, "클라이언트 설정 파일", &mut self.paths.config)
                 | path_edit(ui, "스킬 상위 폴더", &mut self.paths.skills)
@@ -448,15 +487,15 @@ impl SetupUi {
         }
         if let Some(inspection) = &self.inspection {
             if let Some(path) = &inspection.executables[usize::from(self.client == Client::Codex)] {
-                ui.label(small("PATH에서 클라이언트 실행 파일 확인"));
+                ui.label(small("확인한 클라이언트 실행 파일"));
                 path_label(ui, path);
             } else {
                 ui.label(small(
-                    "앱의 PATH에서 클라이언트 실행 파일을 찾지 못했습니다.",
+                    "PATH와 표준 설치 위치에서 클라이언트 실행 파일을 찾지 못했습니다.",
                 ));
             }
         } else if self.progress.is_none() {
-            ui.label(small("기록 홈을 바꿨다면 경로 다시 확인을 선택하세요."));
+            ui.label(small("기록 홈을 바꿨다면 기본 경로 확인을 선택하세요."));
         }
     }
 
@@ -524,7 +563,7 @@ impl SetupUi {
             changed = true;
         }
         if changed {
-            self.invalidate();
+            self.scope_changed();
         }
     }
 
@@ -629,7 +668,14 @@ mod tests {
     fn collapsed_inspection_worker_failure_is_visible_and_retry_recovers() -> anyhow::Result<()> {
         let temp = tempfile::tempdir()?;
         let ctx = Context::default();
-        let mut app = synthetic_connection_app(&ctx, &temp.path().canonicalize()?)?;
+        let base = temp.path().canonicalize()?;
+        let mut app = synthetic_connection_app(&ctx, &base)?;
+        let local = base.join("home/.local/bin");
+        std::fs::create_dir_all(&local)?;
+        let cli = local.join("claude");
+        std::fs::write(&cli, "#!/bin/sh\n")?;
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755))?;
         wait_for(&mut app, |a| a.snapshot.is_some())?;
         let (sender, receiver) = mpsc::channel();
         app.setup.inspect_needed = false;
@@ -649,9 +695,12 @@ mod tests {
             2
         );
         assert!(!labels.contains(&"확인 중"));
-        click_connection_label(&ctx, &mut app, "경로 다시 확인")?;
-        wait_for_connection_label(&ctx, &mut app, "PATH에서 미확인")?;
-        assert!(app.setup.inspection.is_some());
+        click_connection_label(&ctx, &mut app, "기본 경로 확인")?;
+        wait_for_connection_label(&ctx, &mut app, "사용 가능")?;
+        assert_eq!(
+            app.setup.inspection.as_ref().unwrap().executables[0],
+            Some(cli)
+        );
         assert!(app.setup.error.is_none());
         assert!(!app.setup.expanded);
         Ok(())

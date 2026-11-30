@@ -324,3 +324,86 @@ fn merged_collision_does_not_adopt_the_slot_written_by_the_other_program() -> Re
     assert_eq!(fs::read(saved)?, foreign_bytes);
     Ok(())
 }
+
+#[test]
+fn client_detection_uses_the_user_bin_with_a_minimal_path() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let base = temp.path().canonicalize()?;
+    let local = base.join(".local/bin");
+    std::fs::create_dir_all(&local)?;
+    let executable = local.join("codex");
+    std::fs::write(&executable, "#!/bin/sh\nexit 45\n")?;
+    std::fs::set_permissions(
+        &executable,
+        std::os::unix::fs::PermissionsExt::from_mode(0o755),
+    )?;
+
+    assert_eq!(
+        Client::Codex.executable_with_home(base.as_os_str(), Some(&base)),
+        Some(executable)
+    );
+    Ok(())
+}
+
+#[test]
+fn extended_root_selection_is_bounded_sorted_and_excludes_archive_overlap() -> Result<()> {
+    use crate::sources::{MAX_SEARCH_ROOTS, SearchIssueKind, search_sources};
+    let temp = tempfile::tempdir()?;
+    let home = temp.path().canonicalize()?;
+    let archive = home.join(".app-000/archive");
+    std::fs::create_dir_all(&archive)?;
+    let explicit = home.join("selected/sessions");
+    std::fs::create_dir_all(&explicit)?;
+    for i in (1..=140).rev() {
+        std::fs::create_dir(home.join(format!(".app-{i:03}")))?;
+    }
+
+    let scope = search_roots(
+        &[],
+        std::slice::from_ref(&explicit),
+        &[],
+        &archive,
+        Some(&home),
+        true,
+    )?;
+    assert_eq!(scope.roots.len(), MAX_SEARCH_ROOTS);
+    assert_eq!(scope.roots[0].path, explicit);
+    assert!(
+        scope
+            .roots
+            .windows(2)
+            .skip(1)
+            .all(|pair| pair[0].path < pair[1].path)
+    );
+    assert!(
+        scope
+            .roots
+            .iter()
+            .all(|root| root.path != home && !archive.starts_with(&root.path))
+    );
+    let response = search_sources(&scope, &archive, Some(&home))?;
+    assert!(response.incomplete);
+    assert!(
+        response
+            .issues
+            .iter()
+            .any(|issue| issue.kind == SearchIssueKind::RootLimit)
+    );
+    Ok(())
+}
+
+#[test]
+fn preview_rejects_a_root_that_would_reintroduce_an_excluded_subtree() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let excluded = fixture.base.join("initial/excluded");
+    fs::create_dir(&excluded)?;
+    let fail = preview_with_exclusions(fixture.spec(false), std::slice::from_ref(&excluded));
+    assert!(fail.is_err_and(|error| error.to_string().contains("제외한 폴더")));
+    let sibling = fixture.base.join("another");
+    let mut spec = fixture.spec(false);
+    spec.roots = vec![sibling.clone()];
+    let plan = preview_with_exclusions(spec, &[excluded])?;
+    assert_eq!(plan.roots(), [sibling]);
+    assert!(!plan.config().exists());
+    Ok(())
+}

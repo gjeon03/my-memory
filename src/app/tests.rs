@@ -849,3 +849,85 @@ fn connection_view_preserves_the_legacy_transcript() -> Result<()> {
     assert_eq!(app.hits[0].session.id, session_id);
     Ok(())
 }
+
+#[test]
+fn explicit_app_search_opens_confirmation_and_previews_only_selected_mcp_roots() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let base = temp.path().canonicalize()?;
+    let ctx = Context::default();
+    let mut app = synthetic_connection_app(&ctx, &base)?;
+    let home = base.join("home");
+    let settings = home.join(".claude.json");
+    let workbench = home.join(".sample-workbench");
+    let mixed = workbench.join("profiles/one/sessions");
+    let profile = mixed.join("chronology");
+    let other = workbench.join("profiles/two/sessions");
+    let output = |path: &Path| {
+        serde_json::json!({
+            "type": "session_meta", "payload": {"id": path.parent().unwrap().file_name().unwrap().to_str().unwrap()}
+        })
+    };
+    for path in [&profile, &other] {
+        fs::create_dir_all(path)?;
+        fs::write(path.join("rollout.jsonl"), format!("{}\n", output(path)))?;
+    }
+    fs::write(
+        mixed.join("session-claude.jsonl"),
+        r#"{"type":"user","sessionId":"mixed","message":{"content":"Fixture"}}"#.to_owned() + "\n",
+    )?;
+    wait_for_connection_label(&ctx, &mut app, "기록 찾기")?;
+    click_connection_label(&ctx, &mut app, "기록 찾기")?;
+    wait_for_connection_label(
+        &ctx,
+        &mut app,
+        "선택한 범위에서 기록 후보를 찾지 못했습니다.",
+    )?;
+    assert!(
+        label_position(
+            &connection_frame(&ctx, &mut app, vec![]),
+            profile.to_str().unwrap()
+        )
+        .is_none()
+    );
+
+    click_connection_label(&ctx, &mut app, "앱 데이터 폴더도 탐색")?;
+    click_connection_label(&ctx, &mut app, "기록 찾기")?;
+    wait_for_connection_label(&ctx, &mut app, "여러 기록 형식")?;
+    click_connection_label(&ctx, &mut app, "하위 폴더 탐색")?;
+    wait_for_connection_label(&ctx, &mut app, "기본 탐색 범위로 돌아가기")?;
+    wait_for_connection_label(&ctx, &mut app, "지원 형식 확인")?;
+    click_connection_label(&ctx, &mut app, "MCP 범위에 추가")?;
+    click_connection_label(&ctx, &mut app, "연결 확인")?;
+    wait_for_connection_label(&ctx, &mut app, "이 폴더의 기록을 보관할까요?")?;
+    assert!(
+        Archive::open_read_only(&app.data_dir)?
+            .sources()?
+            .is_empty()
+    );
+    assert!(!settings.exists());
+
+    scroll_connections(&ctx, &mut app, 2000.)?;
+    click_connection_label(&ctx, &mut app, "AI로 설정하기")?;
+    wait_for_connection_label(&ctx, &mut app, "설치 미리보기")?;
+    click_connection_label(&ctx, &mut app, "설치 미리보기")?;
+    scroll_to_connection_label(&ctx, &mut app, "설정 도구의 읽기 범위")?;
+    let default = home.join(".claude/projects");
+    let args = serde_json::to_string(&[
+        "--data-dir",
+        app.data_dir.to_str().unwrap(),
+        "--setup",
+        "--allow-root",
+        default.to_str().unwrap(),
+        "--allow-root",
+        profile.to_str().unwrap(),
+    ])?;
+    scroll_connections(&ctx, &mut app, 2000.)?;
+    scroll_to_connection_label(&ctx, &mut app, &args)?;
+    assert!(!settings.exists());
+    assert!(
+        Archive::open_read_only(&app.data_dir)?
+            .sources()?
+            .is_empty()
+    );
+    Ok(())
+}

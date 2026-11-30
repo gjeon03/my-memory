@@ -1,4 +1,11 @@
 mod scan;
+mod search;
+
+pub(crate) use search::app_roots;
+pub use search::{
+    MAX_SEARCH_ROOTS, SearchCandidate, SearchIssue, SearchIssueKind, SearchReport, SearchRoot,
+    SearchRootKind, SearchScope, SearchWork, UnsupportedFormat, search_sources,
+};
 
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -69,6 +76,7 @@ pub struct Probe {
     pub files_seen: usize,
     pub partial_content: bool,
     pub child_directories: Vec<PathBuf>,
+    pub drilldown_truncated: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -121,7 +129,7 @@ pub(crate) fn physical_path(file: &File, path: &Path) -> Result<PathBuf> {
     Ok(resolved)
 }
 
-fn protected_path(path: &Path) -> Result<PathBuf> {
+pub(crate) fn protected_path(path: &Path) -> Result<PathBuf> {
     check_path(path)?;
     match open_root(path) {
         Ok(dir) => physical_path(&dir, path),
@@ -208,7 +216,7 @@ pub struct Discovery {
 impl Discovery {
     pub fn new(roots: &[PathBuf], archive: &Path, home: Option<&Path>) -> Result<Self> {
         ensure!(
-            !roots.is_empty() && roots.len() <= 128,
+            !roots.is_empty() && roots.len() <= MAX_SEARCH_ROOTS,
             "supply 1–128 explicit allowed roots"
         );
         let archive = protected_path(archive)?;
@@ -239,61 +247,90 @@ impl Discovery {
     }
 
     pub(crate) fn inspect(&self, paths: &[PathBuf]) -> Result<Vec<(Probe, Option<Candidate>)>> {
-        ensure!(paths.len() <= 128, "request at most 128 directories");
+        ensure!(
+            paths.len() <= MAX_SEARCH_ROOTS,
+            "request at most 128 directories"
+        );
         let default: Vec<_> = self.roots.iter().map(|(p, _)| p.clone()).collect();
-        let paths = if paths.is_empty() {
-            &default[..]
-        } else {
-            paths
-        };
+        let paths = if paths.is_empty() { &default } else { paths };
         let mut budget = scan::Budget::default();
-        let mut results = Vec::new();
-        for path in paths {
-            allowed(path, &self.archive, self.home.as_deref())?;
-            let (root, expected) = self
-                .roots
-                .iter()
-                .filter(|(r, _)| path.starts_with(r))
-                .max_by_key(|(r, _)| r.components().count())
-                .context("directory outside startup allow-roots")?;
-            let anchor = open_root(root).ok();
-            let current = anchor.as_ref().map(Identity::of).transpose()?;
-            ensure!(
-                current == *expected,
-                "startup root changed; restart setup and discover again"
-            );
-            let Some(anchor) = anchor else {
-                results.push((scan::unreadable(path), None));
-                continue;
-            };
-            let root_location = physical_path(&anchor, root)?;
-            let Ok(dir) = open_components(anchor, path.strip_prefix(root)?) else {
-                results.push((scan::unreadable(path), None));
-                continue;
-            };
-            let location = physical_path(&dir, path)?;
-            allowed(&root_location, &self.archive, self.home.as_deref())?;
-            allowed(&location, &self.archive, self.home.as_deref())?;
-            ensure!(
-                location.starts_with(&root_location),
-                "source moved outside startup root"
-            );
-            let root_identity = expected.context("startup root unavailable; restart setup")?;
-            let identity = Identity::of(&dir)?;
-            let probe = scan::inspect(&dir, &location, &mut budget);
-            let candidate = probe.provider.map(|provider| Candidate {
-                root: root_location,
-                root_identity,
-                path: location,
-                identity,
-                provider,
-            });
-            if let Some(c) = &candidate {
-                c.check_identity()?;
-            }
-            results.push((probe, candidate));
+        paths
+            .iter()
+            .map(|path| {
+                let Some(scoped) = self.open_scoped(path)? else {
+                    return Ok((scan::unreadable(path), None));
+                };
+                scoped.probe(&mut budget, scan::Selection::Full)
+            })
+            .collect()
+    }
+
+    fn authorized_root(&self, path: &Path) -> Result<&(PathBuf, Option<Identity>)> {
+        allowed(path, &self.archive, self.home.as_deref())?;
+        self.roots
+            .iter()
+            .filter(|(root, _)| path.starts_with(root))
+            .max_by_key(|(root, _)| root.components().count())
+            .context("directory outside startup allow-roots")
+    }
+
+    fn open_scoped(&self, path: &Path) -> Result<Option<ScopedDirectory>> {
+        let (root, expected) = self.authorized_root(path)?;
+        let anchor = open_root(root).ok();
+        let current = anchor.as_ref().map(Identity::of).transpose()?;
+        ensure!(
+            current == *expected,
+            "startup root changed; restart setup and discover again"
+        );
+        let Some(anchor) = anchor else {
+            return Ok(None);
+        };
+        let root_location = physical_path(&anchor, root)?;
+        let Ok(dir) = open_components(anchor, path.strip_prefix(root)?) else {
+            return Ok(None);
+        };
+        let location = physical_path(&dir, path)?;
+        allowed(&root_location, &self.archive, self.home.as_deref())?;
+        allowed(&location, &self.archive, self.home.as_deref())?;
+        ensure!(
+            location.starts_with(&root_location),
+            "source moved outside startup root"
+        );
+        Ok(Some(ScopedDirectory {
+            dir,
+            path: location,
+            root: root_location,
+            root_identity: expected.context("startup root unavailable; restart setup")?,
+        }))
+    }
+}
+
+struct ScopedDirectory {
+    dir: File,
+    path: PathBuf,
+    root: PathBuf,
+    root_identity: Identity,
+}
+
+impl ScopedDirectory {
+    fn probe(
+        &self,
+        budget: &mut scan::Budget,
+        selection: scan::Selection,
+    ) -> Result<(Probe, Option<Candidate>)> {
+        let identity = Identity::of(&self.dir)?;
+        let probe = scan::inspect_selected(&self.dir, &self.path, budget, selection);
+        let candidate = probe.provider.map(|provider| Candidate {
+            root: self.root.clone(),
+            root_identity: self.root_identity,
+            path: self.path.clone(),
+            identity,
+            provider,
+        });
+        if let Some(candidate) = &candidate {
+            candidate.check_identity()?;
         }
-        Ok(results)
+        Ok((probe, candidate))
     }
 }
 

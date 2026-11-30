@@ -15,7 +15,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use crate::sources::{Discovery, Identity, check_path, physical_path};
+use crate::sources::{
+    Discovery, Identity, SearchScope, app_roots, check_path, physical_path, protected_path,
+};
 use config::{Merge, Ownership};
 use files::{Contents, Directory, PRIVATE, PreparedConfig, Publication, Receipt, Target};
 
@@ -53,11 +55,31 @@ impl Client {
     }
 
     pub fn executable(self, search_path: &OsStr) -> Option<PathBuf> {
+        self.executable_with_home(search_path, None)
+    }
+
+    pub fn executable_with_home(self, search_path: &OsStr, home: Option<&Path>) -> Option<PathBuf> {
         let command = match self {
             Self::Claude => "claude",
             Self::Codex => "codex",
         };
+        let local = home.into_iter().flat_map(|home| {
+            [
+                home.join(".local/bin"),
+                home.join("bin"),
+                home.join(".bun/bin"),
+            ]
+        });
+        let system = [
+            "/opt/homebrew/bin",
+            "/usr/local/bin",
+            "/opt/local/bin",
+            "/usr/bin",
+        ]
+        .map(PathBuf::from);
         std::env::split_paths(search_path)
+            .chain(local)
+            .chain(system)
             .filter(|dir| dir.is_absolute())
             .map(|dir| dir.join(command))
             .find(|path| {
@@ -79,6 +101,17 @@ pub fn default_roots(claude_home: &Path, codex_home: &Path) -> [PathBuf; 3] {
         codex_home.join("sessions"),
         codex_home.join("archived_sessions"),
     ]
+}
+
+pub fn search_roots(
+    defaults: &[PathBuf],
+    extra: &[PathBuf],
+    excluded: &[PathBuf],
+    archive: &Path,
+    home: Option<&Path>,
+    include_apps: bool,
+) -> Result<SearchScope> {
+    app_roots(defaults, extra, excluded, archive, home, include_apps)
 }
 
 pub fn root_status(path: &Path, archive: &Path, home: Option<&Path>) -> RootStatus {
@@ -230,7 +263,14 @@ fn inspect_skill(skills: &Path) -> Result<Target> {
     Ok(target)
 }
 
-pub fn preview(mut spec: InstallSpec) -> Result<InstallPreview> {
+pub fn preview(spec: InstallSpec) -> Result<InstallPreview> {
+    preview_with_exclusions(spec, &[])
+}
+
+pub fn preview_with_exclusions(
+    mut spec: InstallSpec,
+    excluded: &[PathBuf],
+) -> Result<InstallPreview> {
     for path in [&spec.home, &spec.config, &spec.skills, &spec.archive] {
         check_path(path).context("설치 대상은 절대 경로로 입력하세요.")?;
     }
@@ -253,12 +293,22 @@ pub fn preview(mut spec: InstallSpec) -> Result<InstallPreview> {
     let read_only = read_only_entry(&spec.mcp_executable, &spec.archive)?;
     Discovery::new(&spec.roots, &spec.archive, Some(&spec.home))
         .context("보관소와 홈 전체를 제외한 탐색 폴더를 1곳 이상 지정하세요.")?;
+    let excluded = excluded
+        .iter()
+        .map(|path| protected_path(path))
+        .collect::<Result<Vec<_>>>()?;
     let mut derived_roots = Vec::new();
     let mut roots = Vec::new();
     for path in &spec.roots {
         let dir = Directory::inspect(path).context("링크가 없는 탐색 폴더 경로를 확인하세요.")?;
         let opened = dir.open(false)?.context("탐색 폴더가 없습니다.")?;
         let physical = physical_path(&opened, path)?;
+        ensure!(
+            !excluded
+                .iter()
+                .any(|excluded| physical.starts_with(excluded) || excluded.starts_with(&physical)),
+            "제외한 폴더와 겹치는 설치 범위가 있습니다. 더 좁은 탐색 폴더를 선택하세요."
+        );
         if !derived_roots.contains(&physical) {
             roots.push(Directory::inspect(&physical)?);
             derived_roots.push(physical);

@@ -1,4 +1,5 @@
 use super::{Inbox, files::random_id};
+use crate::Archive;
 use crate::mcp::ToolArgs;
 use crate::sources::{ADAPTERS, Candidate, Discovery};
 use anyhow::{Context, Result, ensure};
@@ -95,7 +96,7 @@ struct Status {
 impl Server {
     #[tool(
         name = "memory_discover_sources",
-        description = "Find supported session formats in approved directories using bounded JSONL samples. Use child_directories and paths to narrow a large or mixed scope. Candidate IDs are temporary. No transcript content is returned.",
+        description = "Find session directories and other potential stores inside approved startup roots. Check incomplete and issues, and use child_directories and paths to narrow a large or mixed scope. Only verified folders have temporary candidate IDs. No transcript content is returned.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -107,12 +108,31 @@ impl Server {
         Parameters(ToolArgs(args)): Parameters<ToolArgs<Paths>>,
     ) -> CallToolResult {
         self.run(move |state| {
-            let found = state.discovery.inspect(&args.paths)?;
+            let (found, confirmations) = state.discovery.search_with_candidates(&args.paths)?;
+            let mut response = serde_json::to_value(&found)?;
+            let archive = if found.candidates.iter().any(|entry| entry.unsupported_format.is_none()) {
+                Archive::read_only(&state.inbox.archive, true).ok()
+            } else {
+                None
+            };
             let mut candidates = HashMap::new();
-            let mut entries = Vec::new();
-            for (probe, candidate) in found {
-                let mut item = serde_json::to_value(&probe)?;
-                item["guidance"] = json!(probe.status.guidance());
+            for (index, (entry, candidate)) in found.candidates.iter().zip(confirmations).enumerate() {
+                let item = &mut response["candidates"][index];
+                item["guidance"] = json!(if entry.unsupported_format.is_some() {
+                    "Potential store identified by filename only. This format has no supported adapter."
+                } else {
+                    entry.probe.status.guidance()
+                });
+                if entry.unsupported_format.is_none() {
+                    let connected = archive.as_ref().and_then(|archive| {
+                        archive.db.query_row(
+                            "SELECT EXISTS(SELECT 1 FROM source WHERE provider IN ('claude','codex') AND path=?)",
+                            [entry.probe.path.to_str()?],
+                            |row| row.get::<_, bool>(0),
+                        ).ok()
+                    });
+                    item["already_connected"] = json!(connected);
+                }
                 if let Some(candidate) = candidate {
                     let id = state
                         .candidates
@@ -123,14 +143,14 @@ impl Server {
                     candidates.insert(id.clone(), candidate);
                     item["candidate_id"] = json!(id);
                 }
-                entries.push(item);
             }
+            response["supported_adapters"] = json!(ADAPTERS);
             // Retain older discoveries while bounding server memory across requests.
             if state.candidates.len() + candidates.len() > 128 {
                 state.candidates.clear();
             }
             state.candidates.extend(candidates);
-            Ok(json!({"supported_adapters": ADAPTERS, "candidates": entries}))
+            Ok(response)
         })
         .await
     }

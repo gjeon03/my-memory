@@ -6,7 +6,7 @@ use my_memory::{
     sources::{self, FolderInspection, Probe, ProbeStatus},
 };
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::mpsc::{Receiver, TryRecvError},
 };
 
@@ -24,6 +24,42 @@ impl Registration {
     pub(super) fn open_form(&mut self) {
         self.open = true;
         self.reveal = true;
+    }
+
+    fn inspect_path(
+        &mut self,
+        ctx: &egui::Context,
+        path: PathBuf,
+        archive: PathBuf,
+        home: Option<PathBuf>,
+    ) {
+        self.result = None;
+        match setup::spawn(ctx, move || {
+            let archive = archive.canonicalize()?;
+            sources::inspect_folder(&path, &archive, home.as_deref())
+        }) {
+            Ok(job) => self.job = Some(job),
+            Err(_) => {
+                self.result = Some(Err(anyhow::anyhow!(
+                    "백그라운드 작업을 시작할 수 없습니다."
+                )))
+            }
+        }
+    }
+
+    fn open_discovered(
+        &mut self,
+        ctx: &egui::Context,
+        path: PathBuf,
+        archive: &Path,
+        home: Option<&Path>,
+    ) {
+        if self.registering || self.job.is_some() {
+            return;
+        }
+        self.path = path.display().to_string();
+        self.open_form();
+        self.inspect_path(ctx, path, archive.to_owned(), home.map(Path::to_owned));
     }
 
     pub(super) fn finish(&mut self, result: Result<(), String>) {
@@ -45,7 +81,14 @@ impl MemoryApp {
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                self.setup.show(ui, self.snapshot.as_ref());
+                if let Some(path) = self.setup.show(ui, self.snapshot.as_ref()) {
+                    self.registration.open_discovered(
+                        ui.ctx(),
+                        path,
+                        &self.data_dir,
+                        self.setup.home(),
+                    );
+                }
                 ui.add_space(14.);
                 ui.horizontal(|ui| {
                     ui.label(semibold("기록 경로", 20.));
@@ -190,20 +233,12 @@ impl MemoryApp {
                     {
                         let path = PathBuf::from(&form.path);
                         if path.is_absolute() {
-                            let archive = self.data_dir.clone();
-                            let home = self.setup.home().map(|home| home.to_owned());
-                            form.result = None;
-                            match setup::spawn(ui.ctx(), move || {
-                                let archive = archive.canonicalize()?;
-                                sources::inspect_folder(&path, &archive, home.as_deref())
-                            }) {
-                                Ok(job) => form.job = Some(job),
-                                Err(_) => {
-                                    form.result = Some(Err(anyhow::anyhow!(
-                                        "백그라운드 작업을 시작할 수 없습니다."
-                                    )))
-                                }
-                            }
+                            form.inspect_path(
+                                ui.ctx(),
+                                path,
+                                self.data_dir.clone(),
+                                self.setup.home().map(Path::to_owned),
+                            );
                         } else {
                             form.result =
                                 Some(Err(anyhow::anyhow!("기록 폴더의 절대 경로를 입력하세요.")));

@@ -634,3 +634,83 @@ fn independently_registered_source_recovers_after_growth_beyond_discovery_budget
     assert_eq!(status.source_id, Some(id));
     Ok(())
 }
+
+#[test]
+fn setup_mcp_discovers_nested_stores_within_startup_roots() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let base = temp.path().canonicalize()?;
+    let data = base.join("archive");
+    let root = base.join("approved");
+    let found = root.join("profiles/one/sessions");
+    let outside = base.join("outside/sessions");
+    let dependency = root.join("node_modules/hidden/sessions");
+    let database = found.join("backup/history.sqlite");
+    let export = root.join("other/sessions/backup/conversations.json");
+    fs::create_dir_all(database.parent().unwrap())?;
+    fs::create_dir_all(export.parent().unwrap())?;
+    fs::create_dir_all(&dependency)?;
+    fs::create_dir_all(&outside)?;
+    fs::write(found.join("rollout.jsonl"), FORMAT)?;
+    fs::write(outside.join("rollout.jsonl"), FORMAT)?;
+    fs::write(dependency.join("rollout.jsonl"), FORMAT)?;
+    fs::write(&database, "synthetic private database")?;
+    fs::write(&export, "synthetic private JSON")?;
+    symlink(&outside, root.join("linked"))?;
+    drop(Archive::open(&data)?);
+
+    let mut cli = setup(&data, &[&root])?;
+    let report = cli.success("memory_discover_sources", json!({}))?;
+    assert_eq!(report["roots"][0]["path"], root.to_str().unwrap());
+    assert_eq!(report["work"]["validation_files"], 1);
+    assert_eq!(report["incomplete"], false);
+    assert!(!report.to_string().contains("synthetic"));
+    let candidates = report["candidates"].as_array().unwrap();
+    for (path, format) in [(&database, "database"), (&export, "json")] {
+        let item = candidates
+            .iter()
+            .find(|item| item["path"] == path.to_str().unwrap())
+            .unwrap();
+        assert_eq!(item["unsupported_format"], format);
+        assert!(item.get("candidate_id").is_none());
+    }
+    assert_eq!(candidates.len(), 4);
+    let verified = candidates
+        .iter()
+        .find(|item| item["status"] == "verified")
+        .unwrap();
+    assert_eq!(verified["path"], found.to_str().unwrap());
+    assert_eq!(verified["already_connected"], false);
+    let req = cli.success(
+        "memory_configure_source",
+        json!({"candidate_id":verified["candidate_id"]}),
+    )?;
+    assert_eq!(req["status"], "pending_confirmation");
+    assert!(Archive::open_read_only(&data)?.sources()?.is_empty());
+    assert!(!error(cli.call("memory_discover_sources", json!({"paths":[&outside]}))?)?.is_empty());
+    let dependency_error =
+        error(cli.call("memory_discover_sources", json!({"paths":[dependency]}))?)?;
+    assert!(dependency_error.contains("directory excluded from discovery"));
+    let linked = cli.success(
+        "memory_discover_sources",
+        json!({"paths":[root.join("linked")]}),
+    )?;
+    assert_eq!(linked["incomplete"], true);
+    assert_eq!(linked["candidates"].as_array().unwrap().len(), 0);
+    let mut archive = Archive::open(&data)?;
+    Inbox::open(&data, None)?.resolve(req["id"].as_str().unwrap(), true, &mut archive)?;
+    let connected = cli.success("memory_discover_sources", json!({"paths":[&found]}))?;
+    assert_eq!(connected["candidates"][0]["already_connected"], true);
+    assert_eq!(
+        connected["candidates"][0]["candidate_id"],
+        verified["candidate_id"]
+    );
+    for i in 0..256 {
+        fs::write(found.join(format!("rollout-{i:03}.jsonl")), FORMAT)?;
+    }
+    let limited = cli.success("memory_discover_sources", json!({"paths":[&found]}))?;
+    let folder = &limited["candidates"][0];
+    assert_eq!(folder["status"], "limit_reached");
+    assert_eq!(folder["already_connected"], true);
+    assert!(folder.get("candidate_id").is_none());
+    cli.finish_clean()
+}
