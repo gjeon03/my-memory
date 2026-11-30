@@ -45,9 +45,63 @@ fn receipt(db: &Connection, provider: Provider, path: &Path) -> Result<Option<Re
     }))
 }
 
+fn registered_id(db: &Connection, candidate: &Candidate) -> Result<Option<i64>> {
+    let path = candidate.path.to_str().context("invalid source path")?;
+    Ok(db
+        .query_row(
+            "SELECT id FROM source WHERE provider=? AND path=?",
+            params![candidate.provider.as_str(), path],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
+fn renew_receipt(
+    db: &Connection,
+    source_id: i64,
+    approval: &str,
+    candidate: &Candidate,
+) -> Result<()> {
+    ensure!(
+        db.execute(
+            "UPDATE setup_source SET request_id=?,candidate=? WHERE source_id=?",
+            params![approval, serde_json::to_string(candidate)?, source_id]
+        )? == 1,
+        "source approval is missing"
+    );
+    Ok(())
+}
+
 impl Archive {
     pub(super) fn setup_owner(&self, candidate: &Candidate) -> Result<Option<String>> {
         Ok(receipt(&self.db, candidate.provider, &candidate.path)?.map(|r| r.request_id))
+    }
+
+    pub(super) fn already_registered(
+        &self,
+        candidate: &Candidate,
+        request: &str,
+        previous: Option<&str>,
+    ) -> Result<bool> {
+        match receipt(&self.db, candidate.provider, &candidate.path)? {
+            Some(r) => Ok(r.request_id == request),
+            None => Ok(previous.is_none() && registered_id(&self.db, candidate)?.is_some()),
+        }
+    }
+
+    pub(crate) fn register_manual(&mut self, candidate: &Candidate) -> Result<i64> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        candidate.check_identity()?;
+        let id = Self::add_source_at_path(&tx, candidate.provider, &candidate.path)?;
+        if receipt(&tx, candidate.provider, &candidate.path)?.is_some() {
+            // A direct confirmation supersedes any earlier approval of this owned
+            // source. Independent sources continue using their path-based behavior.
+            renew_receipt(&tx, id, &super::files::random_id()?, candidate)?;
+        }
+        tx.commit()?;
+        Ok(id)
     }
 
     pub(crate) fn open_collection_root(&self, source: &Source) -> Result<File> {
@@ -68,15 +122,7 @@ impl Archive {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         candidate.check_identity()?;
         let path = candidate.path.to_str().context("invalid source path")?;
-        let id: Option<i64> = tx
-            .query_row(
-                "SELECT id FROM source WHERE provider=? AND path=?",
-                params![candidate.provider.as_str(), path],
-                |r| r.get(0),
-            )
-            .optional()?;
-        let json = serde_json::to_string(candidate)?;
-        let id = if let Some(id) = id {
+        let id = if let Some(id) = registered_id(&tx, candidate)? {
             if let Some(current) = receipt(&tx, candidate.provider, &candidate.path)? {
                 if current.request_id == request {
                     ensure!(
@@ -88,10 +134,7 @@ impl Archive {
                         Some(current.request_id.as_str()) == previous,
                         "source has a newer approval"
                     );
-                    tx.execute(
-                        "UPDATE setup_source SET request_id=?,candidate=? WHERE source_id=?",
-                        params![request, json, id],
-                    )?;
+                    renew_receipt(&tx, id, request, candidate)?;
                 }
             } else {
                 ensure!(previous.is_none(), "setup registration receipt is missing");
@@ -114,7 +157,7 @@ impl Archive {
             )?;
             tx.execute(
                 "INSERT INTO setup_source(source_id,request_id,candidate) VALUES(?,?,?)",
-                params![id, request, json],
+                params![id, request, serde_json::to_string(candidate)?],
             )?;
             id
         };

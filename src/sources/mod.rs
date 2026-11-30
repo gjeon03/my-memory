@@ -193,11 +193,6 @@ impl Candidate {
         self.open()?;
         Ok(())
     }
-
-    pub(crate) fn register(&self, db: &mut Archive) -> Result<i64> {
-        self.check_identity()?;
-        db.add_source_at_path(self.provider, &self.path)
-    }
 }
 
 pub struct Discovery {
@@ -317,5 +312,5 @@ pub(crate) fn register(
         candidate.provider == provider,
         "selected provider does not match the detected records"
     );
-    candidate.register(db)
+    db.register_manual(&candidate)
 }

@@ -461,6 +461,15 @@ fn unknown_state_fields_never_trigger_approval_recovery() -> Result<()> {
 
 #[test]
 fn later_confirmation_rebinds_only_its_owned_source_and_preserves_pause() -> Result<()> {
+    check_reapproval(false)
+}
+
+#[test]
+fn manual_confirmation_rebinds_the_owned_source_and_preserves_pause() -> Result<()> {
+    check_reapproval(true)
+}
+
+fn check_reapproval(manual: bool) -> Result<()> {
     let temp = tempfile::tempdir()?;
     let base = temp.path().canonicalize()?;
     let data = base.join("db");
@@ -487,9 +496,23 @@ fn later_confirmation_rebinds_only_its_owned_source_and_preserves_pause() -> Res
         path.join("b.jsonl"),
         FORMAT.replace("synthetic local message", "freshly approved directory"),
     )?;
-    let new = inbox.propose(&scope, &path)?;
-    assert_eq!(inbox.resolve(&new.id, true, &mut db)?.source_id, Some(id));
-    assert!(!db.sources()?[0].enabled);
+    let new = if manual {
+        drop(db);
+        let app = Runtime::start(&data, || {})?;
+        snapshot(&app, |_| true)?;
+        app.command(Command::Register(my_memory::Provider::Claude, path.clone()))?;
+        snapshot(&app, |s| {
+            s.sources.len() == 1 && s.sources[0].id == id && !s.sources[0].enabled
+        })?;
+        drop(app);
+        None
+    } else {
+        let req = inbox.propose(&scope, &path)?;
+        assert_eq!(inbox.resolve(&req.id, true, &mut db)?.source_id, Some(id));
+        assert!(!db.sources()?[0].enabled);
+        drop(db);
+        Some(req.id)
+    };
 
     // An old approved intent cannot replace the newer receipt, even when the old
     // physical directory has returned and independently passes content validation.
@@ -497,27 +520,71 @@ fn later_confirmation_rebinds_only_its_owned_source_and_preserves_pause() -> Res
     fs::rename(&original, &path)?;
     fs::rename(finished, &active)?;
     fs::write(&active, serde_json::to_vec(&stale)?)?;
-    drop(db);
     let app = Runtime::start(&data, || {})?;
     snapshot(&app, |s| s.sources.len() == 1 && !s.sources[0].enabled)?;
     assert_eq!(
         inbox.status(&old.id)?.status,
         my_memory::setup::RequestStatus::Failed
     );
-    assert_eq!(
-        inbox.status(&new.id)?.status,
-        my_memory::setup::RequestStatus::Connected
-    );
+    if let Some(new) = new {
+        assert_eq!(
+            inbox.status(&new)?.status,
+            my_memory::setup::RequestStatus::Connected
+        );
+    }
     drop(app);
     fs::rename(&path, &original)?;
     fs::rename(&replacement, &path)?;
-    let mut db = Archive::open(&data)?;
-    db.set_source_enabled(id, true)?;
-    assert!(db.collect(id, false)?.errors.is_empty());
+    let app = Runtime::start(&data, || {})?;
+    snapshot(&app, |s| !s.sources[0].enabled)?;
+    app.command(Command::SetEnabled(id, true))?;
+    snapshot(&app, |s| {
+        s.watching.contains(&path) && s.sources[0].session_count == 1
+    })?;
     assert_eq!(
-        db.search("freshly approved directory", &SessionFilter::default(), 1)?
+        Archive::open_read_only(&data)?
+            .search("freshly approved directory", &SessionFilter::default(), 1)?
             .len(),
         1
     );
+    Ok(())
+}
+
+#[test]
+fn independently_registered_source_recovers_after_growth_beyond_discovery_budget() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let base = temp.path().canonicalize()?;
+    let data = base.join("db");
+    let path = base.join("independent");
+    fs::create_dir(&path)?;
+    fs::write(path.join("first.jsonl"), FORMAT)?;
+    let scope = Discovery::new(std::slice::from_ref(&path), &data, None)?;
+    let mut db = Archive::open(&data)?;
+    let id = db.add_source(my_memory::Provider::Claude, &path)?;
+    db.set_source_enabled(id, false)?;
+    let inbox = Inbox::open(&data, None)?;
+    let req = inbox.propose(&scope, &path)?;
+    let name = format!("{}.json", req.id);
+    let active = inbox.path().join(&name);
+    let mut record: Value = serde_json::from_slice(&fs::read(&active)?)?;
+    record["state"] = json!({"state":"approved"});
+    assert_eq!(inbox.resolve(&req.id, true, &mut db)?.source_id, Some(id));
+    fs::rename(inbox.path().join("finished").join(name), &active)?;
+    fs::write(active, serde_json::to_vec(&record)?)?;
+    for i in 0..256 {
+        fs::write(path.join(format!("{i}.jsonl")), FORMAT)?;
+    }
+    assert_eq!(
+        scope.discover(&[])?.remove(0).status,
+        my_memory::sources::ProbeStatus::LimitReached
+    );
+    drop(db);
+    let app = Runtime::start(&data, || {})?;
+    snapshot(&app, |s| {
+        s.sources.len() == 1 && s.sources[0].id == id && !s.sources[0].enabled
+    })?;
+    let status = inbox.status(&req.id)?;
+    assert_eq!(status.status, my_memory::setup::RequestStatus::Connected);
+    assert_eq!(status.source_id, Some(id));
     Ok(())
 }

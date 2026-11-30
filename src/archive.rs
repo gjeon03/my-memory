@@ -114,14 +114,18 @@ impl Archive {
             "source must not be a symlink"
         );
         let path = path.canonicalize()?;
-        self.add_source_at_path(provider, &path)
+        Self::add_source_at_path(&self.db, provider, &path)
     }
 
     // Verified discovery paths already have descriptor-checked components. Resolving
     // them again here would follow a symlink introduced after validation.
-    pub(crate) fn add_source_at_path(&mut self, provider: Provider, path: &Path) -> Result<i64> {
+    pub(crate) fn add_source_at_path(
+        db: &Connection,
+        provider: Provider,
+        path: &Path,
+    ) -> Result<i64> {
         let path = path.to_str().context("source path must be valid UTF-8")?;
-        let id = self.db.query_row(
+        let id = db.query_row(
             "INSERT INTO source(provider,path) VALUES(?1,?2)
              ON CONFLICT(provider,path) DO UPDATE SET path=excluded.path RETURNING id",
             params![provider.as_str(), path],

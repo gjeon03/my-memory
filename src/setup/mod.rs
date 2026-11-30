@@ -255,8 +255,12 @@ impl Inbox {
             // A crash after the SQLite commit leaves a durable approved request.
             // Collection may already have changed the original sampling budget.
             // Recover its source ID by the registered key after checking identity.
-            let owner = archive.setup_owner(candidate)?;
-            let validation = if freshly_reviewed || owner.as_ref() == Some(&record.id) {
+            let validation = if freshly_reviewed
+                || archive.already_registered(
+                    candidate,
+                    &record.id,
+                    previous_request_id.as_deref(),
+                )? {
                 candidate
                     .validate_scope(&self.archive, self.home.as_deref())
                     .and_then(|()| candidate.check_identity())
