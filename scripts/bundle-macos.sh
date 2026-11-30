@@ -26,6 +26,8 @@ bundle_name='My Memory.app'
 bundle_id=local.mymemory.app
 executables='my-memory my-memory-cli my-memory-mcp'
 notice=THIRD-PARTY-NOTICES.md
+icon=MyMemory.icns
+icon_source="$project_dir/resources/icons/my-memory.png"
 licenses='rmcp-3.12.0-LICENSE.txt toml_edit-0.25.18-LICENSE-MIT.txt toml_writer-1.2.0-LICENSE-MIT.txt'
 skill=skills/my-memory-setup/SKILL.md
 llama_runtime=llama-b12774
@@ -46,7 +48,7 @@ validate_bundle() {
     validate_directory "$directory"
   done
 
-  for path in "$contents/Info.plist" "$resources/$notice" "$resources/$llama_runtime/$notice" "$resources/$skill"; do
+  for path in "$contents/Info.plist" "$resources/$icon" "$resources/$notice" "$resources/$llama_runtime/$notice" "$resources/$skill"; do
     validate_optional_file "$path"
   done
   for license in $licenses; do
@@ -89,6 +91,7 @@ check_output_location() {
 }
 
 validate_destination
+validate_optional_file "$icon_source"
 cargo build --release --locked --bin my-memory --bin my-memory-cli --bin my-memory-mcp \
   --target "$target" --target-dir "$project_dir/target"
 release="$project_dir/target/$target/release"
@@ -151,6 +154,18 @@ done
 install -m 644 "$project_dir/resources/$skill" "$staging_dir/SKILL.md"
 mv -f "$staging_dir/SKILL.md" "$staged_resources/$skill"
 
+iconset="$staging_dir/MyMemory.iconset"
+mkdir "$iconset"
+for size in 16 32 128 256 512; do
+  sips -z "$size" "$size" "$icon_source" \
+    --out "$iconset/icon_${size}x${size}.png" >/dev/null
+  retina_size=$((size * 2))
+  sips -z "$retina_size" "$retina_size" "$icon_source" \
+    --out "$iconset/icon_${size}x${size}@2x.png" >/dev/null
+done
+iconutil -c icns "$iconset" -o "$staging_dir/$icon"
+mv -f "$staging_dir/$icon" "$staged_resources/$icon"
+
 "$project_dir/scripts/provision-llama-macos.sh" "$staged_resources" >/dev/null
 
 cat > "$staging_dir/Info.plist" <<EOF
@@ -166,6 +181,8 @@ cat > "$staging_dir/Info.plist" <<EOF
   <string>my-memory</string>
   <key>CFBundleIdentifier</key>
   <string>$bundle_id</string>
+  <key>CFBundleIconFile</key>
+  <string>$icon</string>
   <key>CFBundleInfoDictionaryVersion</key>
   <string>6.0</string>
   <key>CFBundleName</key>
