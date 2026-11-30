@@ -154,6 +154,7 @@ impl SetupUi {
     fn inspect(&mut self, ctx: &Context) {
         let paths = self.paths.clone();
         self.inspect_needed = false;
+        self.error = None;
         self.launch(ctx, move || {
             let archive = paths.archive.canonicalize().unwrap_or(paths.archive);
             let home = paths.home.is_absolute().then_some(paths.home.as_path());
@@ -298,7 +299,9 @@ impl SetupUi {
                     let (state, color) = match &self.inspection {
                         Some(info) if info.executables[index].is_some() => ("사용 가능", GREEN),
                         Some(_) => ("PATH에서 미확인", MUTED),
-                        None => ("확인 중", MUTED),
+                        None if self.progress.is_some() => ("확인 중", MUTED),
+                        None if self.error.is_some() => ("확인 실패", RED),
+                        None => ("확인 필요", MUTED),
                     };
                     table_cell(ui, cell_width, 28., medium(state, 12.).color(color));
                     let count = snapshot.map(|snap| {
@@ -342,11 +345,16 @@ impl SetupUi {
                 });
             }
         });
-        if !self.expanded {
-            return;
+        if self.expanded {
+            ui.add_space(4.);
+            card(PAPER, 16, 12).show(ui, |ui| self.configuration(ui));
         }
-        ui.add_space(4.);
-        card(PAPER, 16, 12).show(ui, |ui| self.configuration(ui));
+        if let Some(error) = &self.error {
+            ui.add(Label::new(egui::RichText::new(error).color(RED)).wrap());
+            if !self.expanded && ui.button("경로 다시 확인").clicked() {
+                self.inspect(ui.ctx());
+            }
+        }
     }
 
     fn configuration(&mut self, ui: &mut Ui) {
@@ -394,9 +402,6 @@ impl SetupUi {
             if self.error.is_none() {
                 ui.colored_label(GREEN, "설정 준비 완료 · 클라이언트 재연결 필요");
             }
-        }
-        if let Some(error) = &self.error {
-            ui.add(Label::new(egui::RichText::new(error).color(RED)).wrap());
         }
     }
 
@@ -610,4 +615,45 @@ fn show_preview(ui: &mut Ui, preview: &InstallPreview) -> bool {
         ));
     }
     primary(ui, "설정 적용").clicked()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::tests::{
+        click_connection_label, connection_frame, synthetic_connection_app,
+        visible_connection_labels, wait_for, wait_for_connection_label,
+    };
+
+    #[test]
+    fn collapsed_inspection_worker_failure_is_visible_and_retry_recovers() -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let ctx = Context::default();
+        let mut app = synthetic_connection_app(&ctx, &temp.path().canonicalize()?)?;
+        wait_for(&mut app, |a| a.snapshot.is_some())?;
+        let (sender, receiver) = mpsc::channel();
+        app.setup.inspect_needed = false;
+        app.setup.progress = Some(receiver);
+        drop(sender);
+        let frame = connection_frame(&ctx, &mut app, vec![]);
+        let labels: Vec<_> = visible_connection_labels(&frame).collect();
+        assert_eq!(
+            labels
+                .iter()
+                .filter(|text| text.contains("백그라운드 작업이 끝나지 않았습니다"))
+                .count(),
+            1
+        );
+        assert_eq!(
+            labels.iter().filter(|text| **text == "확인 실패").count(),
+            2
+        );
+        assert!(!labels.contains(&"확인 중"));
+        click_connection_label(&ctx, &mut app, "경로 다시 확인")?;
+        wait_for_connection_label(&ctx, &mut app, "PATH에서 미확인")?;
+        assert!(app.setup.inspection.is_some());
+        assert!(app.setup.error.is_none());
+        assert!(!app.setup.expanded);
+        Ok(())
+    }
 }

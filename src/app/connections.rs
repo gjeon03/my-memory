@@ -332,21 +332,10 @@ fn source_card(ui: &mut Ui, snap: &Snapshot, source: &Source) -> bool {
     );
     card(if color == RED { ERROR_BG } else { PAPER }, 16, 9).show(ui, |ui| {
         ui.set_width(ui.available_width());
-        ui.horizontal(|ui| {
-            let path_width = (ui.available_width() - 242.).max(100.);
-            ui.allocate_ui_with_layout(
-                egui::vec2(path_width, 36.),
-                egui::Layout::top_down(egui::Align::Min),
-                |ui| {
-                    ui.set_width(path_width);
-                    ui.spacing_mut().item_spacing.y = 2.;
-                    ui.add(Label::new(mono_medium(&path, 12.)).truncate())
-                        .on_hover_text(&path);
-                    ui.label(small(provider(source.provider)));
-                },
-            );
-            ui.label(medium(text, 12.).color(color));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        ui.allocate_ui_with_layout(
+            egui::vec2(ui.available_width(), 40.),
+            egui::Layout::right_to_left(egui::Align::Center),
+            |ui| {
                 let action = if source.enabled {
                     "일시정지"
                 } else {
@@ -363,8 +352,21 @@ fn source_card(ui: &mut Ui, snap: &Snapshot, source: &Source) -> bool {
                 {
                     details.toggle(ui);
                 }
-            });
-        });
+                ui.label(medium(text, 12.).color(color));
+                let path_width = ui.available_width();
+                ui.allocate_ui_with_layout(
+                    egui::vec2(path_width, 36.),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        ui.set_width(path_width);
+                        ui.spacing_mut().item_spacing.y = 2.;
+                        ui.add(Label::new(mono_medium(&path, 12.)).truncate())
+                            .on_hover_text(&path);
+                        ui.label(small(provider(source.provider)));
+                    },
+                );
+            },
+        );
         if report.is_some_and(|report| report.interrupted) {
             ui.colored_label(ORANGE, "수집 중단 · 완료한 파일까지 반영됨");
         }

@@ -348,7 +348,7 @@ fn semantic_hit_scrolls_to_highlight_in_a_long_korean_code_tail() -> Result<()> 
     Ok(())
 }
 
-fn connection_frame(
+pub(super) fn connection_frame(
     ctx: &Context,
     app: &mut MemoryApp,
     events: Vec<egui::Event>,
@@ -370,7 +370,7 @@ fn connection_frame(
     output
 }
 
-fn visible_connection_labels(output: &egui::FullOutput) -> impl Iterator<Item = &str> {
+pub(super) fn visible_connection_labels(output: &egui::FullOutput) -> impl Iterator<Item = &str> {
     output.shapes.iter().filter_map(|shape| {
         let egui::Shape::Text(text) = &shape.shape else {
             return None;
@@ -382,7 +382,11 @@ fn visible_connection_labels(output: &egui::FullOutput) -> impl Iterator<Item = 
     })
 }
 
-fn click_connection_label(ctx: &Context, app: &mut MemoryApp, label: &str) -> Result<()> {
+pub(super) fn click_connection_label(
+    ctx: &Context,
+    app: &mut MemoryApp,
+    label: &str,
+) -> Result<()> {
     let output = connection_frame(ctx, app, vec![]);
     let pos = label_position(&output, label).ok_or_else(|| {
         anyhow::anyhow!(
@@ -419,7 +423,11 @@ fn pointer_click(pos: egui::Pos2) -> [Vec<egui::Event>; 2] {
     ]
 }
 
-fn wait_for_connection_label(ctx: &Context, app: &mut MemoryApp, label: &str) -> Result<()> {
+pub(super) fn wait_for_connection_label(
+    ctx: &Context,
+    app: &mut MemoryApp,
+    label: &str,
+) -> Result<()> {
     wait_for(app, |a| a.snapshot.is_some())?;
     let end = Instant::now() + Duration::from_secs(5);
     loop {
@@ -436,7 +444,7 @@ fn wait_for_connection_label(ctx: &Context, app: &mut MemoryApp, label: &str) ->
     }
 }
 
-fn synthetic_connection_app(ctx: &Context, base: &Path) -> Result<MemoryApp> {
+pub(super) fn synthetic_connection_app(ctx: &Context, base: &Path) -> Result<MemoryApp> {
     let home = base.join("home");
     let archive = base.join("archive");
     let mcp = base.join("app/my-memory-mcp");
@@ -580,6 +588,68 @@ fn sidebar_row_edge_filters_sessions_and_toolbar_search_opens_matching_message()
         a.view == View::Records && a.target == Some(0) && a.messages.len() == 1
     })?;
     ensure!(app.messages[0].body == body);
+    Ok(())
+}
+
+#[test]
+fn narrow_expanded_source_keeps_watch_errors_and_action_bounds_separate() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let ctx = Context::default();
+    let mut app = synthetic_connection_app(&ctx, &temp.path().canonicalize()?)?;
+    wait_for(&mut app, |a| a.snapshot.is_some())?;
+    let path = app.data_dir.join("long-component".repeat(12));
+    let snapshot = app.snapshot.as_mut().unwrap();
+    snapshot.sources.push(my_memory::Source {
+        id: 1,
+        provider: Provider::Codex,
+        path: path.clone(),
+        enabled: true,
+        last_success: None,
+        error: None,
+        session_count: 0,
+    });
+    snapshot
+        .watch_errors
+        .insert(path.clone(), "watch fixture error".into());
+    click_connection_label(&ctx, &mut app, "상세")?;
+    for (enabled, status, action) in [
+        (true, "변경 감지 확인 필요", "일시정지"),
+        (false, "일시정지", "수집 재개"),
+    ] {
+        app.snapshot.as_mut().unwrap().sources[0].enabled = enabled;
+        let frame = connection_frame(&ctx, &mut app, vec![]);
+        let labels: Vec<_> = visible_connection_labels(&frame).collect();
+        ensure!(labels.contains(&"변경 감지 · watch fixture error"));
+        ensure!(labels.contains(&path.to_str().unwrap()));
+        let text_rect = |label: &str| {
+            frame
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.text() == label => {
+                        Some(text.visual_bounding_rect())
+                    }
+                    _ => None,
+                })
+                .ok_or_else(|| anyhow::anyhow!("missing text: {label}"))
+        };
+        let button_rect = |label: &str| -> Result<egui::Rect> {
+            let center = text_rect(label)?.center();
+            frame
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    egui::Shape::Rect(rect) if rect.rect.contains(center) => Some(rect.rect),
+                    _ => None,
+                })
+                .min_by(|a, b| a.area().total_cmp(&b.area()))
+                .ok_or_else(|| anyhow::anyhow!("missing button: {label}"))
+        };
+        let detail = button_rect("상세 접기")?;
+        let action = button_rect(action)?;
+        ensure!(text_rect(status)?.right() < detail.left() && detail.right() < action.left());
+        ensure!(action.right() <= 640.);
+    }
     Ok(())
 }
 
