@@ -146,7 +146,7 @@ impl Server {
 
     #[tool(
         name = "memory_get_context",
-        description = "Read an original message text chunk, its origins, and Pinloom pin information using an internal archive message ID. Continue at next_offset while has_more is true.",
+        description = "Read an original message text chunk, its origins, and pin information using an internal archive message ID. Continue at next_offset while has_more is true.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,

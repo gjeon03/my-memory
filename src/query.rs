@@ -2,7 +2,7 @@ use anyhow::Result;
 use rusqlite::{OptionalExtension, Row, params};
 use std::{io, path::PathBuf};
 
-use crate::ingest::PINLOOM_SESSION_ID_PREFIX;
+use crate::ingest::LEGACY_IMPORT_SESSION_ID_PREFIX;
 use crate::semantic::{SemanticBatch, SemanticCursor, SemanticDocument};
 use crate::{Archive, Message, Provider, SearchHit, Session, SessionFilter, Source};
 
@@ -26,7 +26,7 @@ pub(crate) fn session_conflict() -> String {
     format!(
         "EXISTS(SELECT 1 FROM session sibling
                 WHERE sibling.provider=s.provider AND sibling.native_id=s.native_id AND sibling.id<>s.id
-                AND (instr(sibling.id,'{PINLOOM_SESSION_ID_PREFIX}')=1)=(instr(s.id,'{PINLOOM_SESSION_ID_PREFIX}')=1))"
+                AND (instr(sibling.id,'{LEGACY_IMPORT_SESSION_ID_PREFIX}')=1)=(instr(s.id,'{LEGACY_IMPORT_SESSION_ID_PREFIX}')=1))"
     )
 }
 

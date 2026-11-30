@@ -1,7 +1,6 @@
 mod connections;
 mod evidence;
 mod mcp_connection;
-mod pinloom_import;
 mod records;
 mod search;
 mod semantic_search;
@@ -58,7 +57,6 @@ pub struct MemoryApp {
     from_search: bool,
     focus_search: bool,
     registration: connections::Registration,
-    pinloom_import: pinloom_import::ImportUi,
     mcp_connection: mcp_connection::McpConnection,
 }
 
@@ -95,7 +93,6 @@ impl MemoryApp {
             from_search: false,
             focus_search: false,
             registration: Default::default(),
-            pinloom_import: Default::default(),
             mcp_connection: mcp_connection::McpConnection::new(data_dir),
         };
         app.request(Query::Catalog);
@@ -228,29 +225,6 @@ impl MemoryApp {
                 Event::Error(msg) => {
                     self.collecting = false;
                     self.error = Some(msg);
-                }
-                Event::PinloomInspected { token, result } => {
-                    self.pinloom_import.inspected(token, result);
-                }
-                Event::PinloomCancelled { token } => {
-                    self.pinloom_import.cancelled(token);
-                }
-                Event::PinloomProgress { token, report } => {
-                    self.pinloom_import.progress(token, report);
-                }
-                Event::PinloomFinished {
-                    token,
-                    report,
-                    imports,
-                } => {
-                    let changed = report.sessions_completed != 0;
-                    if self.pinloom_import.finished(token, report) && changed {
-                        if let (Some(snapshot), Some(imports)) = (&mut self.snapshot, imports) {
-                            snapshot.pinloom_imports = imports;
-                        }
-                        self.search.invalidate_evidence();
-                        self.refresh_archive_queries();
-                    }
                 }
                 Event::Answer {
                     generation,

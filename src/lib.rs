@@ -4,7 +4,6 @@ pub mod cli;
 mod ingest;
 pub mod mcp;
 mod model;
-pub mod pinloom;
 mod query;
 pub mod runtime;
 pub mod search_service;

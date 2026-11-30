@@ -241,13 +241,7 @@ impl Archive {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let attached = prior.as_ref().and_then(|p| p.session_id.as_deref());
-        let (session, added) = persist_session(
-            &tx,
-            source.provider,
-            SessionOrigin::Native,
-            &parsed,
-            attached,
-        )?;
+        let (session, added) = persist_session(&tx, source.provider, &parsed, attached)?;
         if let Some(session) = &session {
             tx.execute(
                 "INSERT OR IGNORE INTO provenance(source_id,path,session_id) VALUES(?,?,?)",
@@ -294,31 +288,21 @@ fn compatible(tx: &Transaction<'_>, id: &str, parsed: &Transcript) -> Result<boo
     Ok(true)
 }
 
-pub(crate) const PINLOOM_SESSION_ID_PREFIX: &str = "pinloom-";
+// Keep legacy v2 import IDs separate from native sessions that share a provider and native ID.
+pub(crate) const LEGACY_IMPORT_SESSION_ID_PREFIX: &str = "pinloom-";
 
-pub(crate) enum SessionOrigin {
-    Native,
-    Pinloom,
-}
-
-pub(crate) fn message_id(session_id: &str, sequence: usize) -> String {
-    format!("{session_id}:{sequence}")
-}
-
-pub(crate) fn persist_session(
+fn persist_session(
     tx: &Transaction<'_>,
     provider: Provider,
-    origin: SessionOrigin,
     parsed: &Transcript,
     attached: Option<&str>,
 ) -> Result<(Option<String>, usize)> {
     let Some(native) = &parsed.native_id else {
         return Ok((None, 0));
     };
-    let pinloom = matches!(origin, SessionOrigin::Pinloom);
     let mut candidates = tx.prepare_cached(
         "SELECT id,message_count FROM session WHERE provider=?1 AND native_id=?2
-        AND (instr(id,?4)=1)=?5
+        AND instr(id,?4)<>1
         ORDER BY (id IS ?3) DESC,message_count DESC,id",
     )?;
     let rows = candidates.query_map(
@@ -326,8 +310,7 @@ pub(crate) fn persist_session(
             provider.as_str(),
             native,
             attached,
-            PINLOOM_SESSION_ID_PREFIX,
-            pinloom
+            LEGACY_IMPORT_SESSION_ID_PREFIX
         ],
         |r| Ok((r.get::<_, String>(0)?, crate::query::count(r, 1)?)),
     )?;
@@ -352,12 +335,7 @@ pub(crate) fn persist_session(
                     hash.update(&entry.digest);
                 }
             }
-            let prefix = if pinloom {
-                PINLOOM_SESSION_ID_PREFIX
-            } else {
-                ""
-            };
-            let id = format!("{prefix}{provider}-{:x}", hash.finalize());
+            let id = format!("{provider}-{:x}", hash.finalize());
             tx.execute(
                 "INSERT INTO session(id,provider,native_id,title) VALUES(?,?,?,?)",
                 params![id, provider.as_str(), native, native],
@@ -369,7 +347,7 @@ pub(crate) fn persist_session(
         VALUES(?,?,?,?,?,?,?,?,?,?)")?;
     for (sequence, msg) in parsed.messages.iter().enumerate().skip(count) {
         insert.execute(params![
-            message_id(&id, sequence),
+            format!("{id}:{sequence}"),
             id,
             sequence as i64,
             msg.role,

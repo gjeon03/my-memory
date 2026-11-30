@@ -1,4 +1,4 @@
-use super::{MemoryApp, pinloom_import, theme::*};
+use super::{MemoryApp, theme::*};
 use eframe::egui::{self, Label, ScrollArea, TextEdit, Ui};
 use my_memory::{Provider, runtime::Command};
 use std::path::PathBuf;
@@ -50,12 +50,6 @@ impl MemoryApp {
                 }
             }
             if let Some((id,enabled)) = toggle { self.command(Command::SetEnabled(id,enabled)); }
-            ui.add_space(10.);
-            self.pinloom_import.show(ui, &self.runtime);
-            if let Some(snapshot) = &self.snapshot {
-                ui.add_space(4.);
-                pinloom_import::show_history(ui, &snapshot.pinloom_imports);
-            }
             ui.add_space(10.);
             self.mcp_connection.show(ui);
         });

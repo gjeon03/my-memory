@@ -8,11 +8,13 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use my_memory::pinloom::PinloomImport;
 use my_memory::runtime::{Event, Runtime, Snapshot};
 use my_memory::{Archive, Provider, lock_writer};
 use rusqlite::{Connection, OpenFlags, params};
 use serde_json::{Value, json};
+
+#[path = "support/legacy_archive.rs"]
+mod legacy_archive;
 
 const WAIT: Duration = Duration::from_secs(10);
 const WIRE_LIMIT: usize = 128 * 1024;
@@ -283,6 +285,13 @@ fn protocol_lists_four_read_only_tools_and_pages_all_scoped_unicode_hits() -> Re
         );
         assert_eq!(tool["inputSchema"]["type"], "object");
         assert_eq!(tool["inputSchema"]["additionalProperties"], false);
+        assert!(
+            !tool["description"]
+                .as_str()
+                .unwrap()
+                .to_ascii_lowercase()
+                .contains("pinloom")
+        );
     }
     let status = client.success("memory_status", json!({}))?;
     assert_eq!(status["schema_version"], 2);
@@ -552,41 +561,15 @@ fn v1_is_read_without_migrating_or_reopening_original_files() -> Result<()> {
 }
 
 #[test]
-fn pinloom_origins_keep_original_ids_and_pins_across_many_exports() -> Result<()> {
+fn legacy_origins_keep_original_ids_and_pins_across_many_exports() -> Result<()> {
+    use legacy_archive::{BODY, NATIVE_ID, QUERY, seed};
+
     let temp = tempfile::tempdir()?;
     let data = temp.path().join("archive");
-    let mut archive = Archive::open(&data)?;
-    let file = temp.path().join("fixture.json");
-    let body = "  preserved Pinloom 원문 🧵\n\n";
-    let original_message_id = "artifact-message";
-    for batch in 0..6 {
-        let value = json!({
-            "kind": "pinloom-db-export", "schemaVersion": 2, "exportedAt": format!("2026-11-30T00:00:0{batch}Z"),
-            "counts": {"projects":1, "sessions":1, "messages":1},
-            "projects": [{
-                "id":"artifact-project", "name":"Imported project", "cwd":"/synthetic/imported", "createdAt":DATE, "updatedAt":DATE,
-                "sessions":[{
-                    "id":"artifact-session", "projectId":"artifact-project", "agent":"claude", "agentSessionId":"provider-original",
-                    "title":"Imported session", "createdAt":DATE, "updatedAt":DATE,
-                    "messages":[{
-                        "id":original_message_id, "role":"user", "content":body, "createdAt":DATE,
-                        "pinned":true, "pinTitle":"pinned detail", "pinnedAt":DATE, "sourceMessageId":"original-mirror"
-                    }]
-                }]
-            }]
-        });
-        fs::write(&file, serde_json::to_vec(&value)?)?;
-        let input = PinloomImport::read(&file)?;
-        let report = archive.import_pinloom(&input, |_| true)?;
-        assert!(report.error.is_none() && !report.interrupted);
-        assert_eq!(report.messages_added, usize::from(batch == 0));
-    }
+    let (session_id, message_id) = seed(&data)?;
     let (mut pinned_client, _) = Client::connect(&data)?;
-    let pinned_search = pinned_client.success("memory_search", json!({"query":"Pinloom 원문"}))?;
-    let pinned_context = pinned_client.success(
-        "memory_get_context",
-        json!({"message_id":pinned_search["hits"][0]["message_id"]}),
-    )?;
+    let pinned_context =
+        pinned_client.success("memory_get_context", json!({"message_id":message_id}))?;
     let pin = &pinned_context["origins"]["imports"][0];
     assert_eq!(pin["pinned"], true);
     assert_eq!(pin["pin_title"]["value"], "pinned detail");
@@ -600,23 +583,19 @@ fn pinloom_origins_keep_original_ids_and_pins_across_many_exports() -> Result<()
          WHERE batch_hash IN (SELECT sha256 FROM import_batch ORDER BY sha256 LIMIT 4)",
         [],
     )?;
-    database.execute(
-        "INSERT INTO session(id,provider,native_id,title,message_count) VALUES('claude-native','claude','pinloom:artifact-session','Native',0)", [],
-    )?;
     drop(database);
-    drop(archive);
-    fs::remove_file(&file)?;
+    let database_path = data.join("archive.sqlite3");
+    let before = fs::read(&database_path)?;
 
     let (mut client, _) = Client::connect(&data)?;
     let status = client.success("memory_status", json!({}))?;
     assert_eq!(status["imports"], 6);
     assert_eq!(status["sources"], 0);
-    let page = client.success("memory_search", json!({"query":"Pinloom 원문"}))?;
+    let page = client.success("memory_search", json!({"query":QUERY}))?;
+    assert_eq!(page["hits"].as_array().unwrap().len(), 1);
     let hit = &page["hits"][0];
-    let message_id = hit["message_id"].as_str().unwrap();
-    let session_id = hit["session_id"].as_str().unwrap();
-    assert_ne!(message_id, original_message_id);
-    assert!(session_id.starts_with("pinloom-claude-"));
+    assert_eq!(hit["message_id"], message_id);
+    assert_eq!(hit["session_id"], session_id);
     assert_eq!(hit["origins"]["folders"], json!([]));
     assert_eq!(hit["origins"]["imports_more"], true);
     let imports = hit["origins"]["imports"].as_array().unwrap();
@@ -626,22 +605,22 @@ fn pinloom_origins_keep_original_ids_and_pins_across_many_exports() -> Result<()
         assert_eq!(origin["original_project_id"]["value"], "artifact-project");
         assert_eq!(origin["original_session_id"]["value"], "artifact-session");
         assert_eq!(origin["agent_session_id"]["value"], "provider-original");
-        assert_eq!(origin["original_message_id"]["value"], original_message_id);
+        assert_eq!(origin["original_message_id"]["value"], "artifact-message");
         assert_eq!(origin["source_message_id"]["value"], "original-mirror");
         assert_eq!(origin["pinned"], false);
     }
     let session = client.success("memory_get_session", json!({"session_id":session_id}))?;
-    assert_eq!(
-        session["session"]["native_id"]["value"],
-        "pinloom:artifact-session"
-    );
+    assert_eq!(session["session"]["native_id"]["value"], NATIVE_ID);
     assert_eq!(session["session"]["conflict"], false);
     assert_eq!(session["messages"][0]["message_id"], message_id);
     let context = client.success("memory_get_context", json!({"message_id":message_id}))?;
-    assert_eq!(context["text"], body);
+    assert_eq!(context["text"], BODY);
     assert_eq!(context["pinned"], true);
     assert_eq!(context["origins"], hit["origins"]);
-    client.finish_clean()
+    client.finish_clean()?;
+    assert_eq!(fs::read(&database_path)?, before);
+    assert_eq!(fs::read_dir(&data)?.count(), 1);
+    Ok(())
 }
 
 #[test]

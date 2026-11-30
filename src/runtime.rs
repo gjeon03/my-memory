@@ -9,7 +9,6 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 
-use crate::pinloom::{ImportPreview, ImportRecord, ImportReport, PinloomImport};
 use crate::{
     Archive, CollectionReport, Message, Provider, SearchHit, Session, SessionFilter, Source,
     lock_writer,
@@ -18,23 +17,11 @@ use crate::{
 const DEBOUNCE: Duration = Duration::from_millis(350);
 const MAX_BURST: Duration = Duration::from_secs(2);
 const FALLBACK: Duration = Duration::from_secs(300);
-const IMPORT_PROGRESS_INTERVAL: Duration = Duration::from_millis(50);
 
 pub enum Command {
     Register(Provider, PathBuf),
     SetEnabled(i64, bool),
     Rescan,
-    InspectPinloom {
-        token: u64,
-        path: PathBuf,
-    },
-    ApplyPinloom {
-        token: u64,
-        cancelled: Arc<AtomicBool>,
-    },
-    CancelPinloom {
-        token: u64,
-    },
 }
 
 enum Wake {
@@ -142,29 +129,12 @@ pub struct Snapshot {
     pub watching: HashSet<PathBuf>,
     pub watch_errors: BTreeMap<PathBuf, String>,
     pub reports: HashMap<i64, CollectionReport>,
-    pub pinloom_imports: Vec<ImportRecord>,
 }
 
 pub enum Event {
     Collecting,
     Collected(Snapshot),
     Error(String),
-    PinloomInspected {
-        token: u64,
-        result: Result<ImportPreview, String>,
-    },
-    PinloomCancelled {
-        token: u64,
-    },
-    PinloomProgress {
-        token: u64,
-        report: ImportReport,
-    },
-    PinloomFinished {
-        token: u64,
-        report: ImportReport,
-        imports: Option<Vec<ImportRecord>>,
-    },
     Answer {
         generation: u64,
         kind: QueryKind,
@@ -346,7 +316,6 @@ struct Collector {
     events: Events,
     control: Arc<CollectionControl>,
     reports: HashMap<i64, CollectionReport>,
-    pending_import: Option<(u64, PinloomImport)>,
 }
 
 impl Collector {
@@ -367,7 +336,6 @@ impl Collector {
             events,
             control,
             reports: HashMap::new(),
-            pending_import: None,
         }
     }
 
@@ -500,21 +468,6 @@ impl Collector {
                             result
                         }
                         Command::Rescan => Ok(()),
-                        Command::InspectPinloom { token, path } => {
-                            self.inspect_pinloom(token, &path);
-                            continue;
-                        }
-                        Command::ApplyPinloom { token, cancelled } => {
-                            self.apply_pinloom(token, &cancelled);
-                            continue;
-                        }
-                        Command::CancelPinloom { token } => {
-                            if self.has_pending_import(token) {
-                                self.pending_import = None;
-                            }
-                            self.events.post(Event::PinloomCancelled { token });
-                            continue;
-                        }
                     };
                     if let Err(e) = updated {
                         self.events.post(Event::Error(format!("{e:#}")));
@@ -527,82 +480,6 @@ impl Collector {
                 Ok(Wake::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
             }
         }
-    }
-
-    fn has_pending_import(&self, token: u64) -> bool {
-        self.pending_import
-            .as_ref()
-            .is_some_and(|(pending_token, _)| *pending_token == token)
-    }
-
-    fn inspect_pinloom(&mut self, token: u64, path: &Path) {
-        self.pending_import = None;
-        let result = PinloomImport::read(path)
-            .map(|input| {
-                let preview = input.preview().clone();
-                self.pending_import = Some((token, input));
-                preview
-            })
-            .map_err(|error| format!("{error:#}"));
-        self.events.post(Event::PinloomInspected { token, result });
-    }
-
-    fn apply_pinloom(&mut self, token: u64, cancelled: &AtomicBool) {
-        if !self.has_pending_import(token) {
-            self.events.post(Event::PinloomFinished {
-                token,
-                report: ImportReport {
-                    error: Some("확인할 백업 미리보기가 만료되었습니다.".into()),
-                    ..Default::default()
-                },
-                imports: None,
-            });
-            return;
-        }
-
-        let (_, input) = self.pending_import.take().expect("matching pending import");
-        let total = input.preview().import_sessions;
-        let mut last_progress: Option<(usize, Instant)> = None;
-        let report = self
-            .archive
-            .import_pinloom(&input, |report| {
-                if report.sessions_completed != 0
-                    && last_progress.is_none_or(|(completed, at)| {
-                        report.sessions_completed > completed
-                            && at.elapsed() >= IMPORT_PROGRESS_INTERVAL
-                    })
-                {
-                    last_progress = Some((report.sessions_completed, Instant::now()));
-                    self.events.post(Event::PinloomProgress {
-                        token,
-                        report: report.clone(),
-                    });
-                }
-                report.sessions_completed == total
-                    || !(cancelled.load(Ordering::Acquire)
-                        || self.control.stopped.load(Ordering::Acquire))
-            })
-            .unwrap_or_else(|error| ImportReport {
-                error: Some(format!("{error:#}")),
-                ..Default::default()
-            });
-        let imports = if report.sessions_completed == 0 {
-            None
-        } else {
-            match self.archive.pinloom_imports() {
-                Ok(records) => Some(records),
-                Err(error) => {
-                    self.events
-                        .post(Event::Error(format!("가져오기 내역 조회 오류 · {error:#}")));
-                    None
-                }
-            }
-        };
-        self.events.post(Event::PinloomFinished {
-            token,
-            report,
-            imports,
-        });
     }
 
     fn scan(&mut self, force: bool) {
@@ -650,7 +527,6 @@ impl Collector {
             watching: self.watched.keys().cloned().collect(),
             watch_errors,
             reports: self.reports.clone(),
-            pinloom_imports: self.archive.pinloom_imports()?,
         })
     }
 }
