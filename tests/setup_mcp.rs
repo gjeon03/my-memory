@@ -469,6 +469,20 @@ fn manual_confirmation_rebinds_the_owned_source_and_preserves_pause() -> Result<
     check_reapproval(true)
 }
 
+fn manual_result(runtime: &Runtime) -> Result<Result<(), String>> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match runtime
+            .events
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))?
+        {
+            Event::RegistrationFinished(result) => return Ok(result),
+            Event::Error(error) => bail!("unexpected writer error: {error}"),
+            _ => (),
+        }
+    }
+}
+
 fn check_reapproval(manual: bool) -> Result<()> {
     let temp = tempfile::tempdir()?;
     let base = temp.path().canonicalize()?;
@@ -490,6 +504,12 @@ fn check_reapproval(manual: bool) -> Result<()> {
     stale["state"] = json!({"state":"approved"});
     let id = inbox.resolve(&old.id, true, &mut db)?.source_id.unwrap();
     db.set_source_enabled(id, false)?;
+    let inspect = || -> Result<_> {
+        my_memory::sources::inspect_folder(&path, &data, None)?
+            .candidate
+            .context("verified candidate expected")
+    };
+    let inspected = inspect()?;
     fs::rename(&path, &original)?;
     fs::create_dir(&path)?;
     fs::write(
@@ -500,7 +520,33 @@ fn check_reapproval(manual: bool) -> Result<()> {
         drop(db);
         let app = Runtime::start(&data, || {})?;
         snapshot(&app, |_| true)?;
-        app.command(Command::Register(my_memory::Provider::Claude, path.clone()))?;
+        let observer = rusqlite::Connection::open_with_flags(
+            data.join("archive.sqlite3"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        let receipt = || {
+            observer.query_row(
+                "SELECT request_id,candidate FROM setup_source WHERE source_id=?",
+                [id],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            )
+        };
+        let approved = receipt()?;
+        assert_eq!(approved.0, old.id);
+        app.command(Command::Register(inspected))?;
+        assert!(
+            manual_result(&app)?
+                .unwrap_err()
+                .contains("root was replaced")
+        );
+        assert_eq!(receipt()?, approved);
+        assert!(
+            Archive::open_read_only(&data)?
+                .search("freshly approved directory", &SessionFilter::default(), 1)?
+                .is_empty()
+        );
+        app.command(Command::Register(inspect()?))?;
+        manual_result(&app)?.map_err(anyhow::Error::msg)?;
         snapshot(&app, |s| {
             s.sources.len() == 1 && s.sources[0].id == id && !s.sources[0].enabled
         })?;

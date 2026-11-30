@@ -229,6 +229,7 @@ impl MemoryApp {
                     self.snapshot = Some(snapshot);
                     self.refresh_archive_queries();
                 }
+                Event::RegistrationFinished(result) => self.registration.finish(result),
                 Event::Error(msg) => {
                     self.collecting = false;
                     self.error = Some(msg);

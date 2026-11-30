@@ -580,8 +580,32 @@ fn direct_connection_detects_supported_records_after_keyboard_input() -> Result<
     click_connection_label(&ctx, &mut app, "형식 확인")?;
     scroll_to_connection_label(&ctx, &mut app, "지원 형식 확인")?;
     assert!(app.snapshot.as_ref().unwrap().sources.is_empty());
+    fs::rename(&root, base.join("original"))?;
+    fs::create_dir(&root)?;
+    let mut replacement = fixture;
+    replacement["message"]["content"] = "Freshly confirmed fixture".into();
+    fs::write(root.join("new.jsonl"), format!("{replacement}\n"))?;
+
     click_connection_label(&ctx, &mut app, "이 폴더 연결")?;
-    wait_for(&mut app, |a| a.catalog.len() == 1)?;
+    scroll_to_connection_label(&ctx, &mut app, "형식 확인")?;
+    let output = connection_frame(&ctx, &mut app, vec![]);
+    assert!(
+        visible_connection_labels(&output)
+            .any(|text| text.contains("형식 확인을 다시 눌러 주세요"))
+    );
+    let reader = Archive::open_read_only(&app.data_dir)?;
+    assert!(reader.sources()?.is_empty());
+    assert!(
+        reader
+            .search("Freshly confirmed fixture", &SessionFilter::default(), 1)?
+            .is_empty()
+    );
+
+    click_connection_label(&ctx, &mut app, "형식 확인")?;
+    scroll_to_connection_label(&ctx, &mut app, "지원 형식 확인")?;
+    click_connection_label(&ctx, &mut app, "이 폴더 연결")?;
+    wait_for(&mut app, |a| a.catalog.len() == 1 && !a.messages.is_empty())?;
+    assert_eq!(app.messages[0].body, "Freshly confirmed fixture");
     let sources = &app.snapshot.as_ref().unwrap().sources;
     assert_eq!(sources.len(), 1);
     assert_eq!(sources[0].provider, Provider::Claude);

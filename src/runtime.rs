@@ -6,12 +6,12 @@ use std::sync::{Arc, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 
 use crate::{
-    Archive, CollectionReport, Message, Provider, SearchHit, Session, SessionFilter, Source,
-    lock_writer,
+    Archive, CollectionReport, Message, SearchHit, Session, SessionFilter, Source, lock_writer,
+    sources::InspectedSource,
 };
 
 const DEBOUNCE: Duration = Duration::from_millis(350);
@@ -19,7 +19,7 @@ const MAX_BURST: Duration = Duration::from_secs(2);
 const FALLBACK: Duration = Duration::from_secs(300);
 
 pub enum Command {
-    Register(Provider, PathBuf),
+    Register(InspectedSource),
     ReviewSourceRequest { id: String, accept: bool },
     SetEnabled(i64, bool),
     Rescan,
@@ -139,6 +139,7 @@ pub struct Snapshot {
 pub enum Event {
     Collecting,
     Collected(Snapshot),
+    RegistrationFinished(Result<(), String>),
     Error(String),
     Answer {
         generation: u64,
@@ -540,14 +541,17 @@ impl Collector {
                 Ok(Wake::Command(cmd)) => {
                     let force = matches!(cmd, Command::Rescan);
                     let updated = match cmd {
-                        Command::Register(provider, path) => crate::sources::register(
-                            &mut self.archive,
-                            provider,
-                            &path,
-                            &self.data_dir,
-                            self.home.as_deref(),
-                        )
-                        .map(|_| ()),
+                        Command::Register(candidate) => {
+                            let result = candidate
+                                .register(&mut self.archive, &self.data_dir, self.home.as_deref())
+                                .context(
+                                    "폴더를 연결하지 못했습니다. 형식 확인을 다시 눌러 주세요.",
+                                )
+                                .map(|_| ())
+                                .map_err(|error| format!("{error:#}"));
+                            self.events.post(Event::RegistrationFinished(result));
+                            Ok(())
+                        }
                         Command::ReviewSourceRequest { id, accept } => self
                             .inbox
                             .as_ref()

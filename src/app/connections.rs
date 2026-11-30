@@ -3,7 +3,7 @@ use eframe::egui::{self, Label, ScrollArea, TextEdit, Ui};
 use my_memory::{
     Source,
     runtime::{Command, Snapshot},
-    sources::{self, Probe, ProbeStatus},
+    sources::{self, FolderInspection, Probe, ProbeStatus},
 };
 use std::{
     path::PathBuf,
@@ -13,9 +13,22 @@ use std::{
 #[derive(Default)]
 pub(super) struct Registration {
     path: String,
-    result: Option<anyhow::Result<Probe>>,
-    job: Option<Receiver<anyhow::Result<Probe>>>,
+    result: Option<anyhow::Result<FolderInspection>>,
+    job: Option<Receiver<anyhow::Result<FolderInspection>>>,
     open: bool,
+    registering: bool,
+}
+
+impl Registration {
+    pub(super) fn finish(&mut self, result: Result<(), String>) {
+        match result {
+            Ok(()) => *self = Self::default(),
+            Err(message) => {
+                self.registering = false;
+                self.result = Some(Err(anyhow::Error::msg(message)));
+            }
+        }
+    }
 }
 
 impl MemoryApp {
@@ -78,6 +91,10 @@ impl MemoryApp {
 
     fn registration_form(&mut self, ui: &mut Ui) {
         let form = &mut self.registration;
+        if form.registering {
+            ui.label(small("확인한 폴더를 연결하는 중…"));
+            return;
+        }
         if let Some(job) = &form.job {
             match job.try_recv() {
                 Ok(result) => {
@@ -96,12 +113,11 @@ impl MemoryApp {
         let mut command = None;
         frame(CANVAS, 12, 12).corner_radius(5.).show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            let verified = form
-                .result
-                .as_ref()
-                .and_then(|result| result.as_ref().ok())
-                .filter(|probe| probe.status == ProbeStatus::Verified);
-            if let Some(probe) = verified {
+            if let Some(Ok(FolderInspection {
+                report: probe,
+                candidate: Some(candidate),
+            })) = &form.result
+            {
                 ui.strong("이 폴더의 기록을 보관할까요?");
                 show_probe(ui, probe);
                 ui.label(small(
@@ -109,10 +125,8 @@ impl MemoryApp {
                 ));
                 let edit = ui
                     .horizontal_wrapped(|ui| {
-                        if primary(ui, "이 폴더 연결").clicked()
-                            && let Some(provider) = probe.provider
-                        {
-                            command = Some(Command::Register(provider, probe.path.clone()));
+                        if primary(ui, "이 폴더 연결").clicked() {
+                            command = Some(Command::Register(candidate.clone()));
                         }
                         ui.button("수정").clicked()
                     })
@@ -157,7 +171,7 @@ impl MemoryApp {
                             form.result = None;
                             match setup::spawn(ui.ctx(), move || {
                                 let archive = archive.canonicalize()?;
-                                sources::probe(&path, &archive, home.as_deref())
+                                sources::inspect_folder(&path, &archive, home.as_deref())
                             }) {
                                 Ok(job) => form.job = Some(job),
                                 Err(_) => {
@@ -180,7 +194,7 @@ impl MemoryApp {
                 ui.label(small("기록 형식을 확인하는 중…"));
             }
             match &form.result {
-                Some(Ok(probe)) => show_probe(ui, probe),
+                Some(Ok(inspection)) => show_probe(ui, &inspection.report),
                 Some(Err(error)) => {
                     ui.add(Label::new(egui::RichText::new(error.to_string()).color(RED)).wrap());
                 }
@@ -188,8 +202,11 @@ impl MemoryApp {
             }
         });
         if let Some(command) = command {
-            self.registration = Default::default();
-            self.command(command);
+            form.result = None;
+            form.registering = true;
+            if let Err(error) = self.runtime.command(command) {
+                form.finish(Err(error.to_string()));
+            }
         }
     }
 }

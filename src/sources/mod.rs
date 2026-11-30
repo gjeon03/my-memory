@@ -182,9 +182,13 @@ impl Candidate {
         let dir = self.open()?;
         let probe = scan::inspect(&dir, &self.path, &mut scan::Budget::default());
         ensure!(
-            probe.provider == Some(self.provider),
+            probe.status == ProbeStatus::Verified,
             "{}",
             probe.status.guidance()
+        );
+        ensure!(
+            probe.provider == Some(self.provider),
+            "source format changed since inspection"
         );
         self.check_identity()
     }
@@ -293,24 +297,40 @@ impl Discovery {
     }
 }
 
-pub fn probe(path: &Path, archive: &Path, home: Option<&Path>) -> Result<Probe> {
-    let scope = Discovery::new(&[path.into()], archive, home)?;
-    Ok(scope.discover(&[])?.remove(0))
+#[derive(Clone, Debug)]
+pub struct InspectedSource(Candidate);
+
+impl InspectedSource {
+    pub(crate) fn register(
+        &self,
+        db: &mut Archive,
+        archive: &Path,
+        home: Option<&Path>,
+    ) -> Result<i64> {
+        let home = home.map(protected_path).transpose()?;
+        self.0.verify(archive, home.as_deref())?;
+        db.register_manual(&self.0)
+    }
 }
 
-pub(crate) fn register(
-    db: &mut Archive,
-    provider: Provider,
+pub struct FolderInspection {
+    pub report: Probe,
+    pub candidate: Option<InspectedSource>,
+}
+
+pub fn inspect_folder(
     path: &Path,
     archive: &Path,
     home: Option<&Path>,
-) -> Result<i64> {
+) -> Result<FolderInspection> {
     let scope = Discovery::new(&[path.into()], archive, home)?;
-    let (probe, candidate) = scope.inspect(&[])?.remove(0);
-    let candidate = candidate.with_context(|| probe.status.guidance())?;
-    ensure!(
-        candidate.provider == provider,
-        "selected provider does not match the detected records"
-    );
-    db.register_manual(&candidate)
+    let (report, candidate) = scope.inspect(&[])?.remove(0);
+    Ok(FolderInspection {
+        report,
+        candidate: candidate.map(InspectedSource),
+    })
+}
+
+pub fn probe(path: &Path, archive: &Path, home: Option<&Path>) -> Result<Probe> {
+    Ok(inspect_folder(path, archive, home)?.report)
 }
