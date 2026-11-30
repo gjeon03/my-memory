@@ -1,5 +1,6 @@
 mod model;
 mod read;
+pub(crate) use model::ToolArgs;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -16,7 +17,7 @@ use serde::Serialize;
 use tokio::sync::Mutex;
 
 use crate::Archive;
-use model::{ContextArgs, SearchArgs, SessionArgs, StatusArgs, ToolArgs, ToolFailure};
+use model::{ContextArgs, SearchArgs, SessionArgs, StatusArgs, ToolFailure};
 use read::ReadModel;
 
 // Leave room for the small JSON-RPC envelope in addition to the serialized result.

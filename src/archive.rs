@@ -4,7 +4,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
-use rusqlite::{Connection, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use crate::Provider;
 
@@ -39,12 +39,20 @@ pub fn lock_writer(data_dir: &Path) -> Result<File> {
 
 impl Archive {
     pub fn open_read_only(data_dir: &Path) -> Result<Self> {
+        Self::read_only(data_dir, false)
+    }
+
+    pub(crate) fn read_only(data_dir: &Path, nofollow: bool) -> Result<Self> {
         ensure!(
             !data_dir.as_os_str().is_empty(),
             "explicit data directory required"
         );
         let path = data_dir.join("archive.sqlite3");
-        let db = Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        let mut flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY;
+        if nofollow {
+            flags.insert(rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW);
+        }
+        let db = Connection::open_with_flags(&path, flags)
             .with_context(|| format!("cannot read archive {}", path.display()))?;
         db.busy_timeout(Duration::from_secs(5))?;
         let version: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
@@ -106,6 +114,12 @@ impl Archive {
             "source must not be a symlink"
         );
         let path = path.canonicalize()?;
+        self.add_source_at_path(provider, &path)
+    }
+
+    // Verified discovery paths already have descriptor-checked components. Resolving
+    // them again here would follow a symlink introduced after validation.
+    pub(crate) fn add_source_at_path(&mut self, provider: Provider, path: &Path) -> Result<i64> {
         let path = path.to_str().context("source path must be valid UTF-8")?;
         let id = self.db.query_row(
             "INSERT INTO source(provider,path) VALUES(?1,?2)
@@ -114,6 +128,18 @@ impl Archive {
             |r| r.get(0),
         )?;
         Ok(id)
+    }
+
+    pub(crate) fn source_id_at(&self, provider: Provider, path: &Path) -> Result<Option<i64>> {
+        let path = path.to_str().context("invalid source path")?;
+        Ok(self
+            .db
+            .query_row(
+                "SELECT id FROM source WHERE provider=? AND path=?",
+                params![provider.as_str(), path],
+                |row| row.get(0),
+            )
+            .optional()?)
     }
 
     pub fn set_source_enabled(&mut self, id: i64, enabled: bool) -> Result<()> {

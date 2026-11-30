@@ -188,7 +188,12 @@ fn authoritative_hit_catalog_failures_retries_and_narrow_conflicts() -> Result<(
     let ctx = Context::default();
     let mut app = MemoryApp::new(&ctx, &data)?;
     wait_for(&mut app, |a| {
-        a.query_errors.contains_key(&QueryKind::Catalog) && a.snapshot.is_some()
+        a.snapshot.is_some()
+            && a.query_errors
+                .get(&QueryKind::Catalog)
+                .is_some_and(|(generation, _)| {
+                    Some(generation) == a.generations.get(&QueryKind::Catalog)
+                })
     })?;
     app.error = None;
     let labels = rendered_labels(&ctx, &mut app);

@@ -1,0 +1,321 @@
+mod scan;
+
+use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
+use std::fs::File;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Component, Path, PathBuf};
+
+use crate::{
+    Archive, Provider,
+    ingest::{open_components, open_root},
+};
+
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct Adapter {
+    pub provider: Provider,
+    pub display_name: &'static str,
+}
+
+pub const ADAPTERS: [Adapter; 2] = [
+    Adapter {
+        provider: Provider::Claude,
+        display_name: "Claude Code",
+    },
+    Adapter {
+        provider: Provider::Codex,
+        display_name: "Codex",
+    },
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProbeStatus {
+    Verified,
+    Empty,
+    Unknown,
+    Ambiguous,
+    Unreadable,
+    LimitReached,
+}
+
+impl ProbeStatus {
+    pub fn guidance(self) -> &'static str {
+        match self {
+            Self::Verified => "A supported format was found in complete sampled records.",
+            Self::Empty => {
+                "No complete identifying records yet. Start a session or select another directory."
+            }
+            Self::Unknown => {
+                "The sample includes unrecognized JSONL. Select a directory containing supported session records."
+            }
+            Self::Ambiguous => {
+                "Multiple record formats found. Select separate directories for each format."
+            }
+            Self::Unreadable => {
+                "Select an existing directory with readable files and no symlink ancestors."
+            }
+            Self::LimitReached => "Discovery limit reached. Request narrower child directories.",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Probe {
+    pub path: PathBuf,
+    pub status: ProbeStatus,
+    pub provider: Option<Provider>,
+    pub sampled_files: usize,
+    pub files_seen: usize,
+    pub partial_content: bool,
+    pub child_directories: Vec<PathBuf>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Identity {
+    device: u64,
+    inode: u64,
+}
+
+impl Identity {
+    pub(crate) fn of(file: &File) -> Result<Self> {
+        let m = file.metadata()?;
+        Ok(Self {
+            device: m.dev(),
+            inode: m.ino(),
+        })
+    }
+}
+
+pub(crate) fn check_path(path: &Path) -> Result<()> {
+    ensure!(
+        path.is_absolute()
+            && path.to_str().is_some()
+            && path.as_os_str().len() <= 4096
+            && path
+                .components()
+                .all(|c| matches!(c, Component::RootDir | Component::Normal(_))),
+        "expected a bounded absolute path without parent traversal"
+    );
+    Ok(())
+}
+
+// Case-insensitive filesystems can expose the same directory under multiple
+// spellings. Obtain the on-disk spelling from the open descriptor on macOS.
+pub(crate) fn physical_path(file: &File, path: &Path) -> Result<PathBuf> {
+    #[cfg(target_os = "macos")]
+    let resolved = {
+        use std::os::unix::ffi::OsStrExt;
+        PathBuf::from(std::ffi::OsStr::from_bytes(
+            rustix::fs::getpath(file)?.to_bytes(),
+        ))
+    };
+    #[cfg(not(target_os = "macos"))]
+    let resolved = path.canonicalize()?;
+    ensure!(
+        Identity::of(file)? == Identity::of(&open_root(&resolved)?)?,
+        "directory moved during verification"
+    );
+    check_path(path)?;
+    Ok(resolved)
+}
+
+fn protected_path(path: &Path) -> Result<PathBuf> {
+    check_path(path)?;
+    match open_root(path) {
+        Ok(dir) => physical_path(&dir, path),
+        Err(_) => Ok(path.components().collect()),
+    }
+}
+
+fn allowed(path: &Path, archive: &Path, home: Option<&Path>) -> Result<()> {
+    check_path(path)?;
+    check_path(archive)?;
+    ensure!(
+        path.parent().is_some()
+            && home.is_none_or(|home| !home.starts_with(path))
+            && !archive.starts_with(path)
+            && !path.starts_with(archive),
+        "choose a narrower source outside the archive and below the user home or another approved directory"
+    );
+    Ok(())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Candidate {
+    pub root: PathBuf,
+    pub root_identity: Identity,
+    pub path: PathBuf,
+    pub identity: Identity,
+    pub provider: Provider,
+}
+
+impl Candidate {
+    fn open(&self) -> Result<File> {
+        ensure!(
+            self.path.starts_with(&self.root),
+            "candidate is outside the approved root"
+        );
+        let root = open_root(&self.root)?;
+        ensure!(
+            Identity::of(&root)? == self.root_identity
+                && physical_path(&root, &self.root)? == self.root,
+            "approved root was replaced"
+        );
+        let dir = open_components(root, self.path.strip_prefix(&self.root)?)?;
+        ensure!(
+            Identity::of(&dir)? == self.identity && physical_path(&dir, &self.path)? == self.path,
+            "candidate directory was replaced"
+        );
+        Ok(dir)
+    }
+
+    pub(crate) fn validate_scope(&self, archive: &Path, home: Option<&Path>) -> Result<()> {
+        allowed(&self.root, archive, home)?;
+        allowed(&self.path, archive, home)
+    }
+
+    pub(crate) fn verify(&self, archive: &Path, home: Option<&Path>) -> Result<()> {
+        self.validate_scope(archive, home)?;
+        let dir = self.open()?;
+        let probe = scan::inspect(&dir, &self.path, &mut scan::Budget::default());
+        ensure!(
+            probe.provider == Some(self.provider),
+            "{}",
+            probe.status.guidance()
+        );
+        self.check_identity()
+    }
+
+    pub(crate) fn check_identity(&self) -> Result<()> {
+        self.open()?;
+        Ok(())
+    }
+
+    pub(crate) fn register(&self, db: &mut Archive) -> Result<i64> {
+        self.check_identity()?;
+        db.add_source_at_path(self.provider, &self.path)
+    }
+}
+
+pub struct Discovery {
+    roots: Vec<(PathBuf, Option<Identity>)>,
+    archive: PathBuf,
+    home: Option<PathBuf>,
+}
+
+impl Discovery {
+    pub fn new(roots: &[PathBuf], archive: &Path, home: Option<&Path>) -> Result<Self> {
+        ensure!(
+            !roots.is_empty() && roots.len() <= 128,
+            "supply 1–128 explicit allowed roots"
+        );
+        let archive = protected_path(archive)?;
+        let home = home.map(protected_path).transpose()?;
+        let mut scoped = Vec::new();
+        for path in roots {
+            allowed(path, &archive, home.as_deref())?;
+            let (location, identity) = match open_root(path) {
+                Ok(dir) => (physical_path(&dir, path)?, Some(Identity::of(&dir)?)),
+                Err(_) => (path.components().collect(), None),
+            };
+            allowed(&location, &archive, home.as_deref())?;
+            scoped.push((location, identity));
+        }
+        Ok(Self {
+            roots: scoped,
+            archive,
+            home,
+        })
+    }
+
+    pub fn discover(&self, paths: &[PathBuf]) -> Result<Vec<Probe>> {
+        Ok(self
+            .inspect(paths)?
+            .into_iter()
+            .map(|(probe, _)| probe)
+            .collect())
+    }
+
+    pub(crate) fn inspect(&self, paths: &[PathBuf]) -> Result<Vec<(Probe, Option<Candidate>)>> {
+        ensure!(paths.len() <= 128, "request at most 128 directories");
+        let default: Vec<_> = self.roots.iter().map(|(p, _)| p.clone()).collect();
+        let paths = if paths.is_empty() {
+            &default[..]
+        } else {
+            paths
+        };
+        let mut budget = scan::Budget::default();
+        let mut results = Vec::new();
+        for path in paths {
+            allowed(path, &self.archive, self.home.as_deref())?;
+            let (root, expected) = self
+                .roots
+                .iter()
+                .filter(|(r, _)| path.starts_with(r))
+                .max_by_key(|(r, _)| r.components().count())
+                .context("directory outside startup allow-roots")?;
+            let anchor = open_root(root).ok();
+            let current = anchor.as_ref().map(Identity::of).transpose()?;
+            ensure!(
+                current == *expected,
+                "startup root changed; restart setup and discover again"
+            );
+            let Some(anchor) = anchor else {
+                results.push((scan::unreadable(path), None));
+                continue;
+            };
+            let root_location = physical_path(&anchor, root)?;
+            let Ok(dir) = open_components(anchor, path.strip_prefix(root)?) else {
+                results.push((scan::unreadable(path), None));
+                continue;
+            };
+            let location = physical_path(&dir, path)?;
+            allowed(&root_location, &self.archive, self.home.as_deref())?;
+            allowed(&location, &self.archive, self.home.as_deref())?;
+            ensure!(
+                location.starts_with(&root_location),
+                "source moved outside startup root"
+            );
+            let root_identity = expected.context("startup root unavailable; restart setup")?;
+            let identity = Identity::of(&dir)?;
+            let probe = scan::inspect(&dir, &location, &mut budget);
+            let candidate = probe.provider.map(|provider| Candidate {
+                root: root_location,
+                root_identity,
+                path: location,
+                identity,
+                provider,
+            });
+            if let Some(c) = &candidate {
+                c.check_identity()?;
+            }
+            results.push((probe, candidate));
+        }
+        Ok(results)
+    }
+}
+
+pub fn probe(path: &Path, archive: &Path, home: Option<&Path>) -> Result<Probe> {
+    let scope = Discovery::new(&[path.into()], archive, home)?;
+    Ok(scope.discover(&[])?.remove(0))
+}
+
+pub(crate) fn register(
+    db: &mut Archive,
+    provider: Provider,
+    path: &Path,
+    archive: &Path,
+    home: Option<&Path>,
+) -> Result<i64> {
+    let scope = Discovery::new(&[path.into()], archive, home)?;
+    let (probe, candidate) = scope.inspect(&[])?.remove(0);
+    let candidate = candidate.with_context(|| probe.status.guidance())?;
+    ensure!(
+        candidate.provider == provider,
+        "selected provider does not match the detected records"
+    );
+    candidate.register(db)
+}

@@ -3,7 +3,8 @@ use std::process::ExitCode;
 
 use anyhow::{Context, Result, bail, ensure};
 
-const USAGE: &str = "usage: my-memory-mcp --data-dir <absolute-path>";
+const USAGE: &str =
+    "usage: my-memory-mcp --data-dir <absolute-path> [--setup --allow-root <absolute-path> ...]";
 
 fn main() -> ExitCode {
     match run() {
@@ -34,12 +35,32 @@ fn run() -> Result<()> {
     else {
         bail!(USAGE);
     };
-    ensure!(args.next().is_none(), USAGE);
+    let setup = args.next();
+    ensure!(setup.as_ref().is_none_or(|mode| mode == "--setup"), USAGE);
+    let mut roots = Vec::new();
+    while let Some(flag) = args.next() {
+        ensure!(flag == "--allow-root" && roots.len() < 128, USAGE);
+        let root = args
+            .next()
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .context(USAGE)?;
+        roots.push(root);
+    }
+    ensure!(setup.is_none() || !roots.is_empty(), USAGE);
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .context("could not initialize MCP runtime")?;
-    let result = runtime.block_on(my_memory::mcp::serve(data_dir));
+    let result = if setup.is_some() {
+        runtime.block_on(my_memory::setup::serve(
+            data_dir,
+            roots,
+            std::env::var_os("HOME").map(PathBuf::from),
+        ))
+    } else {
+        runtime.block_on(my_memory::mcp::serve(data_dir))
+    };
     // A failing transport can leave an uncancellable read on Tokio's stdin worker.
     runtime.shutdown_background();
     result

@@ -19,8 +19,15 @@ const DIR: OFlags = OFlags::RDONLY
 
 pub(crate) fn open_root(path: &Path) -> Result<File> {
     ensure!(path.is_absolute(), "expected a registered absolute path");
-    let mut dir = File::open("/")?;
+    open_components(File::open("/")?, path)
+}
+
+pub(crate) fn open_components(mut dir: File, path: &Path) -> Result<File> {
     for component in path.components() {
+        ensure!(
+            component != Component::ParentDir,
+            "parent traversal is not allowed"
+        );
         if let Component::Normal(name) = component {
             dir = fs::openat(&dir, name, DIR, Mode::empty())?.into();
         }

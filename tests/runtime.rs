@@ -131,7 +131,7 @@ fn missing_root_recovers_on_manual_reconcile_and_keeps_archive() -> Result<()> {
 fn registration_requires_a_real_source_and_empty_archive_stays_empty() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let data = temp.path().join("archive");
-    let root = temp.path().join("explicit");
+    let root = temp.path().canonicalize()?.join("explicit");
     fs::create_dir(&root)?;
     append(&root, "opted in")?;
     let runtime = Runtime::start(&data, || {})?;

@@ -23,7 +23,7 @@ impl std::error::Error for ToolFailure {}
 
 #[derive(JsonSchema)]
 #[schemars(transparent)]
-pub(super) struct ToolArgs<T>(pub T);
+pub(crate) struct ToolArgs<T>(pub T);
 
 impl<'de, T: de::DeserializeOwned> Deserialize<'de> for ToolArgs<T> {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
