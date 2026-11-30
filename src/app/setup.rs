@@ -298,6 +298,10 @@ impl SetupUi {
                         ui.label("복원용 설정 백업");
                         path_label(ui, backup);
                     }
+                    if let Some(saved) = &report.concurrent_save {
+                        ui.label("다른 프로그램이 저장한 설정의 복구 위치");
+                        path_label(ui, saved);
+                    }
                     if self.error.is_none() {
                         ui.colored_label(GREEN, "설정 준비 완료 · 클라이언트 재연결 필요");
                     }

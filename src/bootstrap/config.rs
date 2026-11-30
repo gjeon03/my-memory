@@ -50,18 +50,40 @@ pub(super) fn merge(
     }
 }
 
-fn merge_json(
-    current: Option<&[u8]>,
-    owned: &Ownership,
-    desired: &[ServerEntry; 2],
-) -> Result<Merge> {
-    let mut value: Value = serde_json::from_slice(current.unwrap_or(b"{}")).map_err(|e| {
+fn parse_json(current: Option<&[u8]>) -> Result<Value> {
+    serde_json::from_slice(current.unwrap_or(b"{}")).map_err(|e| {
         anyhow!(
             "Claude Code JSON 형식을 확인하세요. ({}행 {}열)",
             e.line(),
             e.column()
         )
-    })?;
+    })
+}
+
+fn json_matches(value: &Value, entry: &ServerEntry) -> bool {
+    let Some(obj) = value.as_object() else {
+        return false;
+    };
+    let kind = obj.get("type");
+    obj.len() == if kind.is_some() { 3 } else { 2 }
+        && kind.is_none_or(|kind| kind.as_str() == Some("stdio"))
+        && obj.get("command").and_then(Value::as_str) == Some(&entry.command)
+        && obj
+            .get("args")
+            .and_then(Value::as_array)
+            .is_some_and(|args| {
+                args.iter()
+                    .map(Value::as_str)
+                    .eq(entry.args.iter().map(|s| Some(s.as_str())))
+            })
+}
+
+fn merge_json(
+    current: Option<&[u8]>,
+    owned: &Ownership,
+    desired: &[ServerEntry; 2],
+) -> Result<Merge> {
+    let mut value = parse_json(current)?;
     let root = value
         .as_object_mut()
         .ok_or_else(|| anyhow!("Claude Code 설정은 JSON 객체여야 합니다."))?;
@@ -73,16 +95,13 @@ fn merge_json(
         let name = SERVER_NAMES[i];
         let mut desired = json!({"type": "stdio", "command": entry.command, "args": entry.args});
         if let Some(existing) = servers.get(name) {
-            let mut fields = existing.clone();
-            if let Some(fields) = fields.as_object_mut() {
-                fields.entry("type").or_insert(json!("stdio"));
-            }
-            if fields == desired {
+            if json_matches(existing, entry) {
                 return Ok(false);
             }
             ensure!(
-                owned[i].as_ref().is_some_and(|old| fields
-                    == json!({"type": "stdio", "command": old.command, "args": old.args})),
+                owned[i]
+                    .as_ref()
+                    .is_some_and(|old| json_matches(existing, old)),
                 "기존 {name} 항목이 My Memory 설치 내용과 달라 변경할 수 없습니다."
             );
             if existing.get("type").is_none() {
@@ -157,16 +176,20 @@ fn update_toml_entry(table: &mut dyn TableLike, entry: &ServerEntry) {
     }
 }
 
+fn parse_toml(current: Option<&[u8]>) -> Result<DocumentMut> {
+    let contents = std::str::from_utf8(current.unwrap_or_default())
+        .map_err(|_| anyhow!("Codex 설정에는 UTF-8 텍스트가 필요합니다."))?;
+    contents
+        .parse()
+        .map_err(|_| anyhow!("Codex TOML 형식을 확인하세요."))
+}
+
 fn merge_toml(
     current: Option<&[u8]>,
     owned: &Ownership,
     desired: &[ServerEntry; 2],
 ) -> Result<Merge> {
-    let contents = std::str::from_utf8(current.unwrap_or_default())
-        .map_err(|_| anyhow!("Codex 설정에는 UTF-8 텍스트가 필요합니다."))?;
-    let mut doc: DocumentMut = contents
-        .parse()
-        .map_err(|_| anyhow!("Codex TOML 형식을 확인하세요."))?;
+    let mut doc = parse_toml(current)?;
     let servers = doc.entry("mcp_servers").or_insert_with(|| {
         let mut table = Table::new();
         table.set_implicit(true);
@@ -206,6 +229,41 @@ fn merge_toml(
         owned,
         changes,
     })
+}
+
+fn retain_matches(proposed: Ownership, matches: impl Fn(&str, &ServerEntry) -> bool) -> Ownership {
+    let [read, setup] = proposed;
+    [
+        read.filter(|entry| matches(SERVER_NAMES[0], entry)),
+        setup.filter(|entry| matches(SERVER_NAMES[1], entry)),
+    ]
+}
+
+pub(super) fn retain_owned(
+    client: Client,
+    current: Option<&[u8]>,
+    proposed: Ownership,
+) -> Result<Ownership> {
+    match client {
+        Client::Claude => {
+            let config = parse_json(current)?;
+            Ok(retain_matches(proposed, |name, entry| {
+                config
+                    .get("mcpServers")
+                    .and_then(|servers| servers.get(name))
+                    .is_some_and(|item| json_matches(item, entry))
+            }))
+        }
+        Client::Codex => {
+            let doc = parse_toml(current)?;
+            Ok(retain_matches(proposed, |name, entry| {
+                doc.get("mcp_servers")
+                    .and_then(Item::as_table_like)
+                    .and_then(|servers| servers.get(name))
+                    .is_some_and(|item| toml_matches(item, entry))
+            }))
+        }
+    }
 }
 
 pub fn read_only_json(entry: &ServerEntry) -> String {

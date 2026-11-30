@@ -1,6 +1,9 @@
 mod config;
 mod files;
 
+#[cfg(test)]
+mod tests;
+
 use anyhow::{Context, Result, ensure};
 use rustix::fs::{self, Access, AtFlags, CWD};
 use serde::{Deserialize, Serialize};
@@ -14,7 +17,7 @@ use std::{
 
 use crate::sources::{Discovery, Identity, check_path, physical_path};
 use config::{Merge, Ownership};
-use files::{Contents, Directory, PRIVATE, Target};
+use files::{Contents, Directory, PRIVATE, PreparedConfig, Publication, Receipt, Target};
 
 pub use config::{SERVER_NAMES, ServerEntry, read_only_json};
 
@@ -153,6 +156,7 @@ pub struct InstallPreview {
     skill_parent: Directory,
     ownership: Target,
     committed: Ownership,
+    recovering: Option<(Receipt, Publication)>,
     executable: Identity,
     archive: Identity,
     roots: Vec<Directory>,
@@ -192,7 +196,7 @@ struct OwnershipRecord {
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct PendingOwnership {
-    digest: String,
+    receipt: Receipt,
     entries: Ownership,
 }
 
@@ -295,9 +299,25 @@ pub fn preview(mut spec: InstallSpec) -> Result<InstallPreview> {
         .map_err(|_| anyhow::anyhow!("보관소의 설치 기록이 손상되었습니다."))?
         .unwrap_or_default();
     let current = config.before.as_ref().map(|file| file.bytes.as_slice());
-    let committed = match (recorded.pending, current) {
-        (Some(pending), Some(current)) if digest(current) == pending.digest => pending.entries,
-        _ => recorded.committed,
+    let (committed, recovering) = if let Some(PendingOwnership { receipt, entries }) =
+        recorded.pending
+    {
+        let state = receipt
+            .inspect(&config)
+            .context("이전 설정 설치의 복구 상태를 확인할 수 없습니다.")?;
+        ensure!(
+            state != Publication::Displaced || !receipt.is_live(&config),
+            "다른 프로그램이 저장한 설정을 이 경로에 보존했습니다. 현재 설정과 비교해 복구한 뒤 다시 시도하세요. {}",
+            receipt.path(&config).display()
+        );
+        let committed = if state == Publication::Published {
+            config::retain_owned(spec.client, current, entries)?
+        } else {
+            recorded.committed
+        };
+        (committed, Some((receipt, state)))
+    } else {
+        (recorded.committed, None)
     };
     let merge = config::merge(spec.client, current, &committed, &entries)?;
     Ok(InstallPreview {
@@ -309,6 +329,7 @@ pub fn preview(mut spec: InstallSpec) -> Result<InstallPreview> {
         skill_parent,
         ownership,
         committed,
+        recovering,
         executable,
         archive,
         roots,
@@ -327,6 +348,7 @@ pub struct InstallReport {
     pub config: Applied,
     pub skill: Applied,
     pub backup: Option<PathBuf>,
+    pub concurrent_save: Option<PathBuf>,
 }
 
 #[derive(Debug)]
@@ -348,6 +370,7 @@ pub fn apply(preview: &InstallPreview) -> std::result::Result<InstallReport, Ins
         config: Applied::Pending,
         skill: Applied::Pending,
         backup: None,
+        concurrent_save: None,
     };
     match apply_inner(preview, &mut report) {
         Ok(()) => Ok(report),
@@ -382,53 +405,34 @@ fn apply_inner(plan: &InstallPreview, report: &mut InstallReport) -> Result<()> 
         .verify()
         .context("미리보기 이후 설치 기록이 변경되었습니다.")?;
 
-    if let Some(bytes) = &plan.merge.bytes {
-        let config_dir = plan
+    let recovered_record = if let Some((receipt, state)) = &plan.recovering {
+        ensure!(
+            receipt.inspect(&plan.config)? == *state,
+            "미리보기 이후 이전 설정 설치의 복구 상태가 변경되었습니다."
+        );
+        let completed = OwnershipRecord {
+            committed: plan.committed.clone(),
+            pending: None,
+        };
+        let record = write_ownership(&plan.ownership, &completed)?;
+        let parent = plan
             .config
             .parent
-            .open(true)
-            .context("클라이언트 설정 폴더를 만들 수 없습니다.")?
-            .context("클라이언트 설정 폴더가 없습니다.")?;
-        plan.config.verify_at(&config_dir)?;
-        if let Some(before) = &plan.config.before {
-            let name = files::random_name("my-memory-backup-")?;
-            files::create(&config_dir, OsStr::new(&name), &before.bytes, PRIVATE)
-                .context("클라이언트 설정을 백업할 수 없습니다.")?;
-            report.backup = Some(plan.config.path.with_file_name(name));
-            config_dir
-                .sync_all()
-                .context("설정 백업을 디스크에 저장할 수 없습니다.")?;
-        }
-        let record = OwnershipRecord {
-            committed: plan.committed.clone(),
-            pending: Some(PendingOwnership {
-                digest: digest(bytes),
-                entries: plan.merge.owned.clone(),
-            }),
-        };
-        write_ownership(&plan.ownership, &record)?;
-        let mode = plan.config.before.as_ref().map_or(PRIVATE, Contents::mode);
-        files::write_atomic(&config_dir, &plan.config, bytes, mode).context(
-            "클라이언트 설정이 변경되었거나 안전하게 저장할 수 없습니다. 새 미리보기를 확인하세요.",
-        )?;
-        report.config = Applied::Written;
-        config_dir
-            .sync_all()
-            .context("클라이언트 설정 기록을 디스크에 확정할 수 없습니다.")?;
-        let current = Target::inspect(plan.ownership.path.clone())
-            .context("설치 기록을 확인할 수 없습니다.")?;
-        ensure!(
-            current.before.as_ref().is_some_and(
-                |file| serde_json::to_vec(&record).is_ok_and(|bytes| bytes == file.bytes)
-            ),
-            "설치 기록이 변경되었습니다. 새 미리보기를 확인하세요."
-        );
-        write_ownership(
-            &current,
-            &OwnershipRecord {
-                committed: plan.merge.owned.clone(),
-                pending: None,
-            },
+            .open(false)?
+            .context("설정 폴더가 없습니다.")?;
+        receipt
+            .clean(&parent, *state)
+            .context("이전 설정 설치의 임시 폴더를 정리할 수 없습니다.")?;
+        Some(record)
+    } else {
+        None
+    };
+    if let Some(bytes) = &plan.merge.bytes {
+        write_config(
+            plan,
+            bytes,
+            recovered_record.as_ref().unwrap_or(&plan.ownership),
+            report,
         )?;
     } else {
         report.config = Applied::AlreadyCurrent;
@@ -443,17 +447,90 @@ fn apply_inner(plan: &InstallPreview, report: &mut InstallReport) -> Result<()> 
     Ok(())
 }
 
-fn write_ownership(target: &Target, record: &OwnershipRecord) -> Result<()> {
+fn write_config(
+    plan: &InstallPreview,
+    bytes: &[u8],
+    ownership: &Target,
+    report: &mut InstallReport,
+) -> Result<()> {
+    let config_dir = plan
+        .config
+        .parent
+        .open(true)
+        .context("클라이언트 설정 폴더를 만들 수 없습니다.")?
+        .context("클라이언트 설정 폴더가 없습니다.")?;
+    plan.config.verify_at(&config_dir)?;
+    if let Some(before) = &plan.config.before {
+        let name = files::random_name("my-memory-backup-")?;
+        files::create(&config_dir, OsStr::new(&name), &before.bytes, PRIVATE)
+            .context("클라이언트 설정을 백업할 수 없습니다.")?;
+        report.backup = Some(plan.config.path.with_file_name(name));
+        config_dir
+            .sync_all()
+            .context("설정 백업을 디스크에 저장할 수 없습니다.")?;
+    }
+    let mode = plan.config.before.as_ref().map_or(PRIVATE, Contents::mode);
+    let prepared = PreparedConfig::new(&config_dir, &plan.config, bytes, mode)
+        .context("설정 교체를 준비할 수 없습니다.")?;
+    let record = OwnershipRecord {
+        committed: plan.committed.clone(),
+        pending: Some(PendingOwnership {
+            receipt: prepared.receipt.clone(),
+            entries: plan.merge.owned.clone(),
+        }),
+    };
+    let current = write_ownership(ownership, &record)?;
+    prepared.replace(&config_dir, &plan.config)
+        .context("설정이 변경되었거나 파일시스템에서 안전한 교체를 지원하지 않습니다. 새 미리보기를 확인하세요.")?;
+    report.config = Applied::Written;
+    let state = prepared.state();
+    if state != Publication::Published {
+        report.concurrent_save = Some(prepared.receipt.path(&plan.config));
+    }
+    prepared
+        .sync(&config_dir)
+        .context("설정 파일과 교체 전 파일을 디스크에 확정할 수 없습니다.")?;
+    ensure!(
+        state == Publication::Published,
+        "설정 교체 중 다른 프로그램이 저장했습니다. 그 설정을 보존했으니 현재 설정과 비교해 복구한 뒤 새 미리보기를 확인하세요."
+    );
+    #[cfg(test)]
+    tests::trigger(tests::Point::AfterSwap, &plan.config.path)?;
+    write_ownership(
+        &current,
+        &OwnershipRecord {
+            committed: plan.merge.owned.clone(),
+            pending: None,
+        },
+    )?;
+    prepared
+        .receipt
+        .clean(&config_dir, state)
+        .context("설정 설치의 임시 폴더를 정리할 수 없습니다.")?;
+    Ok(())
+}
+
+fn write_ownership(target: &Target, record: &OwnershipRecord) -> Result<Target> {
     let dir = target
         .parent
         .open(true)
         .context("보관소에 설치 기록 폴더를 만들 수 없습니다.")?
         .context("보관소의 설치 기록 폴더가 없습니다.")?;
-    files::write_atomic(&dir, target, &serde_json::to_vec(record)?, PRIVATE)
+    let bytes = serde_json::to_vec(record)?;
+    files::write_atomic(&dir, target, &bytes, PRIVATE)
         .context("보관소에 설치 기록을 저장할 수 없습니다.")?;
     dir.sync_all()
         .context("보관소의 설치 기록을 디스크에 확정할 수 없습니다.")?;
-    Ok(())
+    let written =
+        Target::inspect(target.path.clone()).context("설치 기록을 확인할 수 없습니다.")?;
+    ensure!(
+        written
+            .before
+            .as_ref()
+            .is_some_and(|file| file.bytes == bytes),
+        "설치 기록이 변경되었습니다. 새 미리보기를 확인하세요."
+    );
+    Ok(written)
 }
 
 fn install_skill(plan: &InstallPreview, report: &mut InstallReport) -> Result<()> {

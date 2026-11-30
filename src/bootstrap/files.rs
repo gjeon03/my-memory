@@ -1,6 +1,7 @@
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use rustix::fs::{self, Mode, OFlags, RenameFlags};
 use rustix::io::Errno;
+use serde::{Deserialize, Serialize};
 use std::{
     ffi::OsStr,
     fs::File,
@@ -210,7 +211,7 @@ pub(super) fn random_name(prefix: &str) -> Result<String> {
     Ok(format!("{prefix}{:032x}", u128::from_be_bytes(bytes)))
 }
 
-pub(super) fn create(dir: &File, name: &OsStr, bytes: &[u8], mode: Mode) -> Result<()> {
+pub(super) fn create(dir: &File, name: &OsStr, bytes: &[u8], mode: Mode) -> Result<File> {
     let mut file: File = fs::openat(
         dir,
         name,
@@ -227,7 +228,7 @@ pub(super) fn create(dir: &File, name: &OsStr, bytes: &[u8], mode: Mode) -> Resu
     if result.is_err() {
         let _ = fs::unlinkat(dir, name, fs::AtFlags::empty());
     }
-    result
+    result.map(|()| file)
 }
 
 pub(super) fn rename_new(dir: &File, tmp: &OsStr, name: &OsStr) -> Result<()> {
@@ -257,4 +258,171 @@ pub(super) fn write_atomic(dir: &File, target: &Target, bytes: &[u8], mode: Mode
 pub(super) fn make_directory(dir: &File, name: &OsStr) -> Result<File> {
     fs::mkdirat(dir, name, PRIVATE_DIR)?;
     Ok(fs::openat(dir, name, DIRECTORY, Mode::empty())?.into())
+}
+
+const STAGE_PREFIX: &str = ".my-memory-setup-";
+const STAGED_FILE: &str = "configuration";
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Signature {
+    identity: Identity,
+    mode: u32,
+    digest: String,
+}
+
+impl Signature {
+    fn new(contents: &Contents) -> Self {
+        Self {
+            identity: contents.id,
+            mode: contents.mode,
+            digest: super::digest(&contents.bytes),
+        }
+    }
+
+    fn matches(&self, contents: &Contents) -> bool {
+        self.identity == contents.id
+            && self.mode == contents.mode
+            && self.digest == super::digest(&contents.bytes)
+    }
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Receipt {
+    name: String,
+    directory: Identity,
+    prepared: Identity,
+    before: Option<Signature>,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(super) enum Publication {
+    Unpublished,
+    Published,
+    Displaced,
+}
+
+impl Receipt {
+    fn open(&self, parent: &File) -> Result<File> {
+        ensure!(
+            self.name
+                .strip_prefix(STAGE_PREFIX)
+                .is_some_and(|id| { id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()) }),
+            "설치 복구 폴더 이름이 올바르지 않습니다."
+        );
+        let dir: File = fs::openat(parent, self.name.as_str(), DIRECTORY, Mode::empty())?.into();
+        let meta = dir.metadata()?;
+        ensure!(
+            Identity::of(&dir)? == self.directory
+                && meta.uid() == rustix::process::geteuid().as_raw()
+                && meta.mode() & 0o777 == 0o700,
+            "설치 복구 폴더를 확인할 수 없습니다."
+        );
+        Ok(dir)
+    }
+
+    pub(super) fn inspect(&self, config: &Target) -> Result<Publication> {
+        let parent = config
+            .parent
+            .open(false)?
+            .context("설치 복구 폴더의 상위 경로가 없습니다.")?;
+        Ok(self.state(&self.open(&parent)?))
+    }
+
+    pub(super) fn is_live(&self, config: &Target) -> bool {
+        config
+            .before
+            .as_ref()
+            .is_some_and(|file| file.id == self.prepared)
+    }
+
+    pub(super) fn path(&self, config: &Target) -> PathBuf {
+        config.path.with_file_name(&self.name).join(STAGED_FILE)
+    }
+
+    fn state(&self, stage: &File) -> Publication {
+        match (
+            self.before.as_ref(),
+            Contents::read(stage, OsStr::new(STAGED_FILE)),
+        ) {
+            (_, Ok(Some(file))) if file.id == self.prepared => Publication::Unpublished,
+            (Some(before), Ok(Some(file))) if before.matches(&file) => Publication::Published,
+            (None, Ok(None)) => Publication::Published,
+            _ => Publication::Displaced,
+        }
+    }
+
+    pub(super) fn clean(&self, parent: &File, expected: Publication) -> Result<()> {
+        if expected == Publication::Displaced {
+            return Ok(());
+        }
+        let stage = self.open(parent)?;
+        ensure!(
+            self.state(&stage) == expected,
+            "설치 복구 폴더가 변경되었습니다."
+        );
+        match fs::unlinkat(&stage, STAGED_FILE, fs::AtFlags::empty()) {
+            Ok(()) | Err(Errno::NOENT) => (),
+            Err(e) => return Err(e.into()),
+        }
+        fs::unlinkat(parent, self.name.as_str(), fs::AtFlags::REMOVEDIR)?;
+        parent.sync_all()?;
+        Ok(())
+    }
+}
+
+pub(super) struct PreparedConfig {
+    pub(super) receipt: Receipt,
+    stage: File,
+}
+
+impl PreparedConfig {
+    pub(super) fn new(parent: &File, target: &Target, bytes: &[u8], mode: Mode) -> Result<Self> {
+        let name = random_name(STAGE_PREFIX)?;
+        let stage = make_directory(parent, OsStr::new(&name))?;
+        let prepared = (|| {
+            let file = create(&stage, OsStr::new(STAGED_FILE), bytes, mode)?;
+            let prepared = Identity::of(&file)?;
+            stage.sync_all()?;
+            parent.sync_all()?;
+            Ok(Receipt {
+                directory: Identity::of(&stage)?,
+                name: name.clone(),
+                prepared,
+                before: target.before.as_ref().map(Signature::new),
+            })
+        })();
+        match prepared {
+            Ok(receipt) => Ok(Self { receipt, stage }),
+            Err(error) => {
+                let _ = fs::unlinkat(&stage, STAGED_FILE, fs::AtFlags::empty());
+                let _ = fs::unlinkat(parent, name.as_str(), fs::AtFlags::REMOVEDIR);
+                Err(error)
+            }
+        }
+    }
+
+    pub(super) fn replace(&self, parent: &File, target: &Target) -> Result<()> {
+        target.verify_at(parent)?;
+        #[cfg(test)]
+        super::tests::trigger(super::tests::Point::BeforeSwap, &target.path)?;
+        let flags = if self.receipt.before.is_some() {
+            RenameFlags::EXCHANGE
+        } else {
+            RenameFlags::NOREPLACE
+        };
+        fs::renameat_with(&self.stage, STAGED_FILE, parent, target.name(), flags)?;
+        Ok(())
+    }
+
+    pub(super) fn state(&self) -> Publication {
+        self.receipt.state(&self.stage)
+    }
+
+    pub(super) fn sync(&self, parent: &File) -> Result<()> {
+        self.stage.sync_all()?;
+        parent.sync_all()?;
+        Ok(())
+    }
 }

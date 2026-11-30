@@ -450,7 +450,7 @@ fn synthetic_connection_app(ctx: &Context, base: &Path) -> Result<MemoryApp> {
     Ok(app)
 }
 
-fn scroll_connections(ctx: &Context, app: &mut MemoryApp, points: f32) {
+fn scroll_connections(ctx: &Context, app: &mut MemoryApp, points: f32) -> Result<()> {
     connection_frame(
         ctx,
         app,
@@ -465,6 +465,24 @@ fn scroll_connections(ctx: &Context, app: &mut MemoryApp, points: f32) {
             },
         ],
     );
+    for _ in 0..60 {
+        connection_frame(ctx, app, vec![]);
+        if !ctx.input(|input| input.is_scrolling()) {
+            return Ok(());
+        }
+    }
+    anyhow::bail!("synthetic mouse-wheel scroll did not settle")
+}
+
+fn scroll_to_connection_label(ctx: &Context, app: &mut MemoryApp, label: &str) -> Result<()> {
+    for _ in 0..12 {
+        let frame = connection_frame(ctx, app, vec![]);
+        if visible_connection_labels(&frame).any(|text| text == label) {
+            return Ok(());
+        }
+        scroll_connections(ctx, app, -140.)?;
+    }
+    wait_for_connection_label(ctx, app, label)
 }
 
 #[test]
@@ -508,14 +526,16 @@ fn connection_request_can_be_confirmed_and_install_preview_applied_by_pointer() 
     let output = connection_frame(&ctx, &mut app, vec![]);
     let labels: Vec<_> = visible_connection_labels(&output).collect();
     assert!(labels.contains(&settings.to_str().unwrap()));
-    assert!(labels.contains(&"my-memory-setup · 저장"));
     assert!(labels.iter().all(|text| !text.contains("keep-private")));
     assert_eq!(fs::read(&settings)?, b"{\"credential\": \"keep-private\"}");
 
-    scroll_connections(&ctx, &mut app, -280.);
-    wait_for_connection_label(&ctx, &mut app, "설정 적용")?;
+    scroll_to_connection_label(&ctx, &mut app, "my-memory-setup · 저장")?;
+    let output = connection_frame(&ctx, &mut app, vec![]);
+    assert!(visible_connection_labels(&output).all(|text| !text.contains("keep-private")));
+
+    scroll_to_connection_label(&ctx, &mut app, "설정 적용")?;
     click_connection_label(&ctx, &mut app, "설정 적용")?;
-    scroll_connections(&ctx, &mut app, 400.);
+    scroll_connections(&ctx, &mut app, 1000.)?;
     wait_for_connection_label(&ctx, &mut app, "설정 준비 완료 · 클라이언트 재연결 필요")?;
     let installed: serde_json::Value = serde_json::from_slice(&fs::read(&settings)?)?;
     assert_eq!(installed["credential"], "keep-private");
@@ -542,11 +562,11 @@ fn direct_connection_detects_supported_records_after_keyboard_input() -> Result<
         "type": "user", "sessionId": "direct",
         "message": {"role": "user", "content": "Manually collected fixture"}
     });
+    wait_for_connection_label(&ctx, &mut app, "기본 탐색 폴더")?;
     wait_for_connection_label(&ctx, &mut app, "읽기 전용 MCP 설정")?;
     click_connection_label(&ctx, &mut app, "직접 폴더 연결")?;
     wait_for_connection_label(&ctx, &mut app, "기록 폴더")?;
-    scroll_connections(&ctx, &mut app, -280.);
-    wait_for_connection_label(&ctx, &mut app, "형식 확인")?;
+    scroll_to_connection_label(&ctx, &mut app, "형식 확인")?;
     click_connection_label(&ctx, &mut app, "폴더의 절대 경로")?;
     connection_frame(
         &ctx,
@@ -558,7 +578,7 @@ fn direct_connection_detects_supported_records_after_keyboard_input() -> Result<
 
     fs::write(root.join("conversation.jsonl"), format!("{fixture}\n"))?;
     click_connection_label(&ctx, &mut app, "형식 확인")?;
-    wait_for_connection_label(&ctx, &mut app, "지원 형식 확인")?;
+    scroll_to_connection_label(&ctx, &mut app, "지원 형식 확인")?;
     assert!(app.snapshot.as_ref().unwrap().sources.is_empty());
     click_connection_label(&ctx, &mut app, "이 폴더 연결")?;
     wait_for(&mut app, |a| a.catalog.len() == 1)?;
