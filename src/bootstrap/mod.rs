@@ -305,15 +305,18 @@ pub fn preview(mut spec: InstallSpec) -> Result<InstallPreview> {
         let state = receipt
             .inspect(&config)
             .context("이전 설정 설치의 복구 상태를 확인할 수 없습니다.")?;
-        ensure!(
-            state != Publication::Displaced || !receipt.is_live(&config),
-            "다른 프로그램이 저장한 설정을 이 경로에 보존했습니다. 현재 설정과 비교해 복구한 뒤 다시 시도하세요. {}",
-            receipt.path(&config).display()
-        );
-        let committed = if state == Publication::Published {
-            config::retain_owned(spec.client, current, entries)?
-        } else {
-            recorded.committed
+        let committed = match &state {
+            Publication::Published => config::retain_owned(spec.client, current, entries)?,
+            Publication::Unpublished => recorded.committed,
+            Publication::Displaced(saved) => {
+                let saved = saved.as_ref().map(|file| file.bytes.as_slice());
+                ensure!(
+                    !receipt.is_live(&config) || saved.is_some_and(|bytes| Some(bytes) == current),
+                    "다른 프로그램이 저장한 설정을 이 경로에 보존했습니다. 현재 설정과 비교해 복구한 뒤 다시 시도하세요. {}",
+                    receipt.path(&config).display()
+                );
+                config::recover_displaced(spec.client, current, saved, recorded.committed, entries)?
+            }
         };
         (committed, Some((receipt, state)))
     } else {
@@ -421,7 +424,7 @@ fn apply_inner(plan: &InstallPreview, report: &mut InstallReport) -> Result<()> 
             .open(false)?
             .context("설정 폴더가 없습니다.")?;
         receipt
-            .clean(&parent, *state)
+            .clean(&parent, state)
             .context("이전 설정 설치의 임시 폴더를 정리할 수 없습니다.")?;
         Some(record)
     } else {
@@ -505,7 +508,7 @@ fn write_config(
     )?;
     prepared
         .receipt
-        .clean(&config_dir, state)
+        .clean(&config_dir, &state)
         .context("설정 설치의 임시 폴더를 정리할 수 없습니다.")?;
     Ok(())
 }

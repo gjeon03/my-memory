@@ -296,11 +296,11 @@ pub(super) struct Receipt {
     before: Option<Signature>,
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
+#[derive(Eq, PartialEq)]
 pub(super) enum Publication {
     Unpublished,
     Published,
-    Displaced,
+    Displaced(Option<Contents>),
 }
 
 impl Receipt {
@@ -349,17 +349,18 @@ impl Receipt {
             (_, Ok(Some(file))) if file.id == self.prepared => Publication::Unpublished,
             (Some(before), Ok(Some(file))) if before.matches(&file) => Publication::Published,
             (None, Ok(None)) => Publication::Published,
-            _ => Publication::Displaced,
+            (Some(_), Ok(Some(displaced))) => Publication::Displaced(Some(displaced)),
+            _ => Publication::Displaced(None),
         }
     }
 
-    pub(super) fn clean(&self, parent: &File, expected: Publication) -> Result<()> {
-        if expected == Publication::Displaced {
+    pub(super) fn clean(&self, parent: &File, expected: &Publication) -> Result<()> {
+        if matches!(expected, Publication::Displaced(_)) {
             return Ok(());
         }
         let stage = self.open(parent)?;
         ensure!(
-            self.state(&stage) == expected,
+            self.state(&stage) == *expected,
             "설치 복구 폴더가 변경되었습니다."
         );
         match fs::unlinkat(&stage, STAGED_FILE, fs::AtFlags::empty()) {

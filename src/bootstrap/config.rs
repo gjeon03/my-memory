@@ -231,39 +231,112 @@ fn merge_toml(
     })
 }
 
-fn retain_matches(proposed: Ownership, matches: impl Fn(&str, &ServerEntry) -> bool) -> Ownership {
-    let [read, setup] = proposed;
-    [
-        read.filter(|entry| matches(SERVER_NAMES[0], entry)),
-        setup.filter(|entry| matches(SERVER_NAMES[1], entry)),
-    ]
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum EntryStatus {
+    Missing,
+    Matching,
+    Different,
+}
+
+fn classify_entries<T>(
+    expected: &Ownership,
+    get: impl Fn(&str) -> Option<T>,
+    matches: impl Fn(T, &ServerEntry) -> bool,
+) -> [EntryStatus; 2] {
+    std::array::from_fn(|i| match get(SERVER_NAMES[i]) {
+        None => EntryStatus::Missing,
+        Some(item) => {
+            if expected[i]
+                .as_ref()
+                .is_some_and(|entry| matches(item, entry))
+            {
+                EntryStatus::Matching
+            } else {
+                EntryStatus::Different
+            }
+        }
+    })
+}
+
+fn entry_status(
+    client: Client,
+    current: Option<&[u8]>,
+    expected: &Ownership,
+) -> Result<[EntryStatus; 2]> {
+    match client {
+        Client::Claude => {
+            let config = parse_json(current)?;
+            let root = config
+                .as_object()
+                .ok_or_else(|| anyhow!("Claude Code 설정은 JSON 객체여야 합니다."))?;
+            let servers = root
+                .get("mcpServers")
+                .map(|item| {
+                    item.as_object().ok_or_else(|| {
+                        anyhow!("Claude Code mcpServers 설정은 JSON 객체여야 합니다.")
+                    })
+                })
+                .transpose()?;
+            Ok(classify_entries(
+                expected,
+                |name| servers.and_then(|items| items.get(name)),
+                json_matches,
+            ))
+        }
+        Client::Codex => {
+            let config = parse_toml(current)?;
+            let servers = config
+                .get("mcp_servers")
+                .map(|item| {
+                    item.as_table_like().ok_or_else(|| {
+                        anyhow!("Codex mcp_servers 설정은 TOML 테이블이어야 합니다.")
+                    })
+                })
+                .transpose()?;
+            Ok(classify_entries(
+                expected,
+                |name| servers.and_then(|items| items.get(name)),
+                toml_matches,
+            ))
+        }
+    }
 }
 
 pub(super) fn retain_owned(
     client: Client,
     current: Option<&[u8]>,
-    proposed: Ownership,
+    mut expected: Ownership,
 ) -> Result<Ownership> {
-    match client {
-        Client::Claude => {
-            let config = parse_json(current)?;
-            Ok(retain_matches(proposed, |name, entry| {
-                config
-                    .get("mcpServers")
-                    .and_then(|servers| servers.get(name))
-                    .is_some_and(|item| json_matches(item, entry))
-            }))
-        }
-        Client::Codex => {
-            let doc = parse_toml(current)?;
-            Ok(retain_matches(proposed, |name, entry| {
-                doc.get("mcp_servers")
-                    .and_then(Item::as_table_like)
-                    .and_then(|servers| servers.get(name))
-                    .is_some_and(|item| toml_matches(item, entry))
-            }))
+    let statuses = entry_status(client, current, &expected)?;
+    for (entry, status) in expected.iter_mut().zip(statuses) {
+        if status != EntryStatus::Matching {
+            *entry = None;
         }
     }
+    Ok(expected)
+}
+
+pub(super) fn recover_displaced(
+    client: Client,
+    current: Option<&[u8]>,
+    saved: Option<&[u8]>,
+    committed: Ownership,
+    proposed: Ownership,
+) -> Result<Ownership> {
+    let saved_status = match saved {
+        Some(bytes) if saved != current => {
+            entry_status(client, Some(bytes), &committed).unwrap_or([EntryStatus::Different; 2])
+        }
+        _ => [EntryStatus::Different; 2],
+    };
+    let mut matching = retain_owned(client, current, committed)?;
+    let proposed = retain_owned(client, current, proposed)?;
+    for ((known, proposal), saved) in matching.iter_mut().zip(proposed).zip(saved_status) {
+        if proposal.is_some() && saved != EntryStatus::Different {
+            *known = proposal;
+        }
+    }
+    Ok(matching)
 }
 
 pub fn read_only_json(entry: &ServerEntry) -> String {

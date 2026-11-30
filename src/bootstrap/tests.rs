@@ -224,3 +224,103 @@ fn a_config_saved_after_the_last_check_is_never_silently_discarded() -> Result<(
     assert_eq!(fs::read(&saved)?, LATE);
     Ok(())
 }
+
+fn collide(plan: &InstallPreview, bytes: Vec<u8>) -> Result<PathBuf> {
+    on(Point::BeforeSwap, plan.config(), move |path| {
+        atomic_save(path, bytes)
+    });
+    let failure = apply(plan).expect_err("a concurrent save should be reported");
+    failure
+        .report
+        .concurrent_save
+        .context("missing recovery file")
+}
+
+#[test]
+fn in_place_copy_of_displaced_config_allows_a_fresh_install() -> Result<()> {
+    let f = Fixture::new()?;
+    let spec = f.spec(false);
+    fs::write(&spec.config, b"{}")?;
+    let plan = preview(spec)?;
+    let saved = collide(&plan, br#"{"unrelated":true}"#.to_vec())?;
+    let before = fs::metadata(plan.config())?;
+    fs::copy(&saved, plan.config())?;
+    use std::os::unix::fs::MetadataExt;
+    let after = fs::metadata(plan.config())?;
+    assert_eq!((before.dev(), before.ino()), (after.dev(), after.ino()));
+    assert_eq!(fs::read(plan.config())?, fs::read(&saved)?);
+    let retry = preview(f.spec(false))?;
+    assert_eq!(apply(&retry)?.config, Applied::Written);
+    assert_eq!(fs::read(&saved)?, br#"{"unrelated":true}"#);
+    let updated = preview(f.spec(true))?;
+    assert_eq!(updated.entry_changes(), [false, true]);
+    Ok(())
+}
+
+#[test]
+fn atomic_merge_with_displaced_config_keeps_only_proven_ownership() -> Result<()> {
+    let f = Fixture::new()?;
+    let spec = f.spec(false);
+    let manual = read_only_json(&read_only_entry(&spec.mcp_executable, &spec.archive)?);
+    fs::write(&spec.config, &manual)?;
+    let plan = preview(spec)?;
+    let mut external: serde_json::Value = serde_json::from_str(&manual)?;
+    external["external"] = serde_json::json!(true);
+    let external = serde_json::to_vec(&external)?;
+    let saved = collide(&plan, external.clone())?;
+    let mut combined: serde_json::Value = serde_json::from_slice(&fs::read(plan.config())?)?;
+    combined["external"] = serde_json::json!(true);
+    atomic_save(plan.config(), serde_json::to_vec(&combined)?)?;
+
+    let retry = preview(f.spec(false))?;
+    assert_eq!(apply(&retry)?.config, Applied::AlreadyCurrent);
+    let record: OwnershipRecord = serde_json::from_slice(&fs::read(&retry.ownership.path)?)?;
+    assert!(record.pending.is_none());
+    assert!(record.committed[0].is_none());
+    assert!(record.committed[1].is_some());
+
+    let expanded = preview(f.spec(true))?;
+    assert_eq!(apply(&expanded)?.config, Applied::Written);
+    let final_config: serde_json::Value = serde_json::from_slice(&fs::read(plan.config())?)?;
+    assert_eq!(final_config["external"], true);
+    assert_eq!(
+        final_config["mcpServers"]["my-memory"],
+        combined["mcpServers"]["my-memory"]
+    );
+    assert_eq!(fs::read(saved)?, external);
+    Ok(())
+}
+
+#[test]
+fn merged_collision_does_not_adopt_the_slot_written_by_the_other_program() -> Result<()> {
+    let f = Fixture::new()?;
+    let spec = f.spec(false);
+    fs::write(&spec.config, b"{}")?;
+    let plan = preview(spec)?;
+    let proposed: serde_json::Value =
+        serde_json::from_slice(plan.merge.bytes.as_ref().context("expected installation")?)?;
+    let mut foreign = serde_json::json!({"unrelated": "kept", "mcpServers": {}});
+    foreign["mcpServers"]["my-memory-setup"] = proposed["mcpServers"]["my-memory-setup"].clone();
+    foreign["mcpServers"]["my-memory-setup"]["env"] = serde_json::json!({"CUSTOM": "keep"});
+    let foreign_bytes = serde_json::to_vec(&foreign)?;
+    let saved = collide(&plan, foreign_bytes.clone())?;
+
+    let mut merged = proposed;
+    merged["unrelated"] = foreign["unrelated"].clone();
+    let mut foreign_entry_kept = merged.clone();
+    foreign_entry_kept["mcpServers"]["my-memory-setup"] =
+        foreign["mcpServers"]["my-memory-setup"].clone();
+    let live = serde_json::to_vec(&foreign_entry_kept)?;
+    atomic_save(plan.config(), &live)?;
+    assert!(preview(f.spec(false)).is_err());
+    assert_eq!(fs::read(plan.config())?, live);
+
+    atomic_save(plan.config(), serde_json::to_vec(&merged)?)?;
+    let retry = preview(f.spec(false))?;
+    assert_eq!(apply(&retry)?.config, Applied::AlreadyCurrent);
+    let record: OwnershipRecord = serde_json::from_slice(&fs::read(&retry.ownership.path)?)?;
+    assert!(record.committed[0].is_some() && record.committed[1].is_none());
+    assert!(preview(f.spec(true)).is_err());
+    assert_eq!(fs::read(saved)?, foreign_bytes);
+    Ok(())
+}
