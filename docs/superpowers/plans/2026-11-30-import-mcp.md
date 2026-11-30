@@ -1,5 +1,7 @@
 # Pinloom Import and Read-only MCP Implementation Plan
 
+> 역사적 구현 기록. 사용자의 범용 설계 교정(D21)으로 Pinloom 전용 가져오기 기능은 폐기 대상이며, 이 문서는 현재 제품 기능 안내가 아니다. 읽기 전용 MCP와 기존 보관 데이터 호환성은 유지한다.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Import explicitly selected Pinloom exports and retrieve the resulting archive from external MCP clients without running collection or AI.

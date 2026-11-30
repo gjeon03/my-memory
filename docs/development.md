@@ -55,7 +55,7 @@ cargo run --locked --bin my-memory-cli -- --data-dir .local/manual collect
 cargo run --locked --bin my-memory-cli -- --data-dir .local/manual search 인증
 ```
 
-CLI 명령은 `demo`, `add-source --provider claude|codex PATH`, `collect`, `sessions`, `search TEXT`를 제공하며 모든 명령에 `--data-dir PATH`가 필요하다. 여러 단어를 단일 검색 인자로 전달하려면 `search "SQLite 마이그레이션"`처럼 인용한다. CLI 실행 파일은 앱 번들의 `Contents/MacOS/my-memory-cli`에 포함되며 `cargo build --locked --bin my-memory-cli`로 별도 빌드할 수도 있다.
+CLI 명령은 `demo`, `add-source --provider claude|codex PATH`, `collect`, `sessions`, `search TEXT`를 제공하며 모든 명령에 `--data-dir PATH`가 필요하다. 개발용 `add-source`는 제공자와 경로를 명시적으로 등록하며 실제 파일 형식은 수집 시 검증한다. 앱의 직접 연결과 AI 설정 도구가 사용하는 사전 탐색·표본 검증과 구분한다. 여러 단어를 단일 검색 인자로 전달하려면 `search "SQLite 마이그레이션"`처럼 인용한다. CLI 실행 파일은 앱 번들의 `Contents/MacOS/my-memory-cli`에 포함되며 `cargo build --locked --bin my-memory-cli`로 별도 빌드할 수도 있다.
 
 `sessions`와 `search`는 기존 보관소를 읽기 전용으로 연다. 경로를 잘못 입력하면 오류를 반환하며 새 폴더나 DB를 만들지 않는다. 조회 오류는 앱에서도 빈 검색 결과와 구분해 표시하고 해당 화면에서 다시 시도할 수 있다.
 
@@ -82,9 +82,9 @@ git diff --check
 
 ## 개발 단계 구분
 
-Pinloom JSON 내보내기 검사·가져오기와 읽기 전용 MCP를 같은 보관소에 연결했다. [사용법](import-mcp.md)과 [검증 결과](research/import-mcp-validation.md)에 현재 범위를 기록했다. MCP는 앱이 닫힌 뒤에도 저장된 원문을 조회할 수 있지만 수집기를 실행하지 않는다. 앱·CLI·MCP 실행 파일이 같은 버전의 보관소를 사용하도록 번들을 함께 갱신한다. 번들 스크립트는 Xcode Command Line Tools의 `cc`로 임시 원자 교체 도구를 만들며, 앱 실행에 별도 C 도구나 Python은 필요 없다.
+범용 기록 소스 연결과 읽기 전용 MCP가 같은 보관소를 사용한다. 앱의 AI 초기 설정은 Claude JSON 또는 Codex TOML 설정을 미리 보고 적용하며, 조회용 MCP와 제한된 탐색용 MCP 및 스킬을 준비한다. 실제 호스트 재연결은 사용자가 수행한다. [연결 사용법](source-connections.md)과 [조회 도구](import-mcp.md)에 현재 계약을 기록한다. 이전 전용 가져오기 writer는 제거하고 저장된 v1/v2 원문·핀·출처의 조회 호환성을 유지한다. MCP는 앱이 닫힌 뒤에도 저장된 원문을 조회할 수 있지만 수집기를 실행하지 않는다. 앱·CLI·MCP 실행 파일이 같은 버전의 보관소를 사용하도록 번들을 함께 갱신한다. 번들 스크립트는 Xcode Command Line Tools의 `cc`로 임시 원자 교체 도구를 만들며, 앱 실행에 별도 C 도구나 Python은 필요 없다.
 
-보관·원문 검색은 AI 모델 호출 없이 작동한다. 의미 검색·색인은 로컬 모델을, 근거 확인은 선택한 Google 모델을 사용한다. 수집 이벤트는 모델을 자동 실행하지 않는다. 창을 닫거나 `⌘Q`를 누르면 앱·수집 스레드와 앱 소유 모델이 종료된다. 세션 요약·주제 연결·MCP 부트스트랩·전역 단축키·메뉴 막대 상주·추가 CLI·업데이트 배포는 후속 단계다.
+보관·원문 검색은 AI 모델 호출 없이 작동한다. 의미 검색·색인은 로컬 모델을, 근거 확인은 선택한 Google 모델을 사용한다. 수집 이벤트는 모델을 자동 실행하지 않는다. 창을 닫거나 `⌘Q`를 누르면 앱·수집 스레드와 앱 소유 모델이 종료된다. 세션 요약·주제 연결·전역 단축키·메뉴 막대 상주·추가 CLI·업데이트 배포는 후속 단계다.
 
 수집 일시정지나 종료 요청 시 이미 시작한 파일의 저장을 마친 다음 멈춘다. 나머지 폴더 전체를 끝낼 때까지 기다리지 않으며, 부분 완료 상태를 전체 수집 성공으로 표시하지 않는다. 재개하면 보관된 발언은 중복하지 않고 남은 파일을 확인한다.
 
@@ -107,7 +107,8 @@ Pinloom JSON 내보내기 검사·가져오기와 읽기 전용 MCP를 같은 �
 | `tempfile` 3.27.0, `getrandom` 0.4.3 | 임시 모델·소켓 경로, 실행별 인증값 | MIT OR Apache-2.0 |
 | `reqwest` 0.13.5, `native-tls` 0.2.18 | 고정 HTTPS 다운로드와 명시적 Google 요청 | MIT OR Apache-2.0 |
 | `tokio` 1.54.1, `hyper` 1.13.0, `hyper-util` 0.1.21, `http-body-util` 0.1.5 | 검색 작업자와 PID 검증된 Unix 소켓 HTTP 연결 | MIT |
-| `rmcp` 3.12.0 | 공식 Rust SDK 기반 읽기 전용 stdio MCP | Apache-2.0, 상류 고지의 MIT 잔존 기여 조건 포함 |
+| `toml_edit` 0.25.18, `toml_writer` 1.2.0 | Codex 설정의 주석 보존 편집·직렬화 | MIT OR Apache-2.0 (MIT 고지 포함) |
+| `rmcp` 3.12.0 | 공식 Rust SDK 기반 조회·설정용 stdio MCP | Apache-2.0, 상류 고지의 MIT 잔존 기여 조건 포함 |
 | llama.cpp b12774 | 별도 자식 프로세스의 로컬 추론 | MIT |
 | EmbeddingGemma 2 Q8 GGUF | 요청 시 별도 다운로드하는 로컬 임베딩 | Apache-2.0 |
 

@@ -26,6 +26,7 @@
 | D18 | 로컬 의미 검색, 요청 시 근거 확인, 복구·자원 검증을 앱에 연결 | 2026-11-30 비교 결과 이후 개발 제안에 “ㄱㄱ” |
 | D19 | 민감정보를 검사한 뒤 GitHub public 저장소 생성·게시 | “github public으로 레포 만들어서 푸시해놔. 민감정보 체크 한번 하고” |
 | D20 | 공유 메모리의 다음 개발 단계 진행 | 외부 대화 검토와 기존 기록·MCP 우선순위 설명 이후 “바로 진행 가능해?” |
+| D21 | 개인 앱 전용 가져오기를 제품에서 분리하고 범용 AI 초기 연결을 우선 구현 | “범용적 설계를 해야지” 이후 범용 소스 연결 수정안에 “진행해” |
 
 ## 개발에서 내린 기술 결정
 
@@ -61,8 +62,10 @@
 
 ### 2026-11-30
 
+- D21 구현은 경로 탐색·형식 검증·연결 제안과 단일 수집기를 공통 구조로 제공한다. 개인 앱 전용 UI·CLI·writer는 제거하고 이전 보관본의 읽기 호환성만 유지한다. [교정 설계](superpowers/specs/2026-11-30-generic-onboarding-design.md) · [구현 계획](superpowers/plans/2026-11-30-generic-onboarding.md)
+
 - D19에 따라 공개 소스 저장소 `gjeon03/my-memory`를 만들었다. 개인 데이터·키·모델·빌드 파일을 제외하고 기존 Git 이력의 민감정보를 검사했다. 소스 공개와 앱 서명·공증 배포는 구분한다.
-- D20의 첫 구현 범위를 Pinloom 내보내기 스냅샷과 읽기 전용 stdio MCP로 정했다. 실제 사용자 기록·전역 클라이언트 설정은 자동 변경하지 않는다. [후속 설계](superpowers/specs/2026-11-30-import-mcp-design.md) · [실행 검증](research/import-mcp-validation.md)
+- D20에서 개발자가 첫 구현 범위를 Pinloom 내보내기 스냅샷과 읽기 전용 stdio MCP로 정했으나, 사용자가 전용 제품 기능화를 거부했다. D21에 따라 전용 가져오기를 제거하고 범용 초기 연결로 교정한다. 이전 범위는 현재 제품 요구사항이 아니다. 실제 사용자 기록·전역 클라이언트 설정은 자동 변경하지 않는다. [후속 설계](superpowers/specs/2026-11-30-import-mcp-design.md) · [실행 검증](research/import-mcp-validation.md)
 
 - D18에 따라 `feat/semantic-search`에서 로컬 의미 검색과 선택적 Google 근거 확인을 앱·ARM64 번들에 연결했다. 합성 자료로 증분 재개·장문 원문 이동·실제 모델 호출을 검증했다. 네이티브 창 자동 제어는 도구가 창을 찾지 못해 확인하지 못했으며, egui 렌더 테스트와 구분해 기록했다. [승인 범위](superpowers/specs/2026-11-30-semantic-search-design.md) · [검증 결과](research/semantic-search-validation.md)
 
