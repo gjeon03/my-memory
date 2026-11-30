@@ -411,7 +411,7 @@ impl SetupUi {
             if ui.button("경로 설정").clicked() {
                 self.edit_paths = !self.edit_paths;
             }
-            if ui.small_button("경로 다시 확인").clicked() {
+            if ui.button("경로 다시 확인").clicked() {
                 recheck = true;
             }
         });
