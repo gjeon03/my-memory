@@ -394,7 +394,12 @@ fn click_connection_label(ctx: &Context, app: &mut MemoryApp, label: &str) -> Re
             let visible = text.visual_bounding_rect().intersect(shape.clip_rect);
             (text.galley.text() == label && visible.is_positive()).then(|| visible.center())
         })
-        .ok_or_else(|| anyhow::anyhow!("connection control is outside the viewport: {label}"))?;
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "connection control is outside the viewport: {label} (visible: {:?})",
+                visible_connection_labels(&output).collect::<Vec<_>>()
+            )
+        })?;
     let button = |pressed| egui::Event::PointerButton {
         pos,
         button: egui::PointerButton::Primary,
@@ -423,22 +428,174 @@ fn wait_for_connection_label(ctx: &Context, app: &mut MemoryApp, label: &str) ->
     }
 }
 
-#[test]
-fn connections_show_native_sources_and_mcp_without_the_retired_card() -> Result<()> {
-    let temp = tempfile::tempdir()?;
-    let data = temp.path().join("archive");
-    let ctx = Context::default();
-    let mut app = MemoryApp::new(&ctx, &data)?;
+fn synthetic_connection_app(ctx: &Context, base: &Path) -> Result<MemoryApp> {
+    let home = base.join("home");
+    let archive = base.join("archive");
+    let mcp = base.join("app/my-memory-mcp");
+    fs::create_dir_all(home.join(".claude/projects"))?;
+    fs::create_dir_all(mcp.parent().unwrap())?;
+    fs::write(&mcp, "#!/bin/sh\n")?;
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(&mcp, fs::Permissions::from_mode(0o755))?;
+    let mut app = MemoryApp::new(ctx, &archive)?;
+    app.setup = setup::SetupUi::with_paths(
+        home.clone(),
+        home.join(".claude"),
+        home.join(".codex"),
+        archive,
+        Some(mcp),
+        base.as_os_str().to_owned(),
+    );
     app.view = View::Connections;
+    Ok(app)
+}
 
-    wait_for_connection_label(&ctx, &mut app, "AI 연결 (MCP)")?;
+fn scroll_connections(ctx: &Context, app: &mut MemoryApp, points: f32) {
+    connection_frame(
+        ctx,
+        app,
+        vec![
+            egui::Event::PointerMoved(egui::pos2(550., 590.)),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0., points),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Wheel,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+    );
+}
+
+#[test]
+fn connection_request_can_be_confirmed_and_install_preview_applied_by_pointer() -> Result<()> {
+    use my_memory::{
+        setup::{Inbox, RequestStatus},
+        sources::Discovery,
+    };
+    let temp = tempfile::tempdir()?;
+    let base = temp.path().canonicalize()?;
+    let ctx = Context::default();
+    let mut app = synthetic_connection_app(&ctx, &base)?;
+    let home = base.join("home");
+    let data = base.join("archive");
+    let root = home.join(".claude/projects");
+    let settings = home.join(".claude.json");
+    fs::write(&settings, b"{\"credential\": \"keep-private\"}")?;
+    let fixture = serde_json::json!({
+        "type": "user", "sessionId": "pending",
+        "message": {"role": "user", "content": "Confirmed through the connection view"}
+    });
+    fs::write(root.join("conversation.jsonl"), format!("{fixture}\n"))?;
+    wait_for(&mut app, |a| a.snapshot.is_some())?;
+    let inbox = Inbox::open(&data, Some(&home))?;
+    let discovery = Discovery::new(std::slice::from_ref(&root), &data, Some(&home))?;
+    let request = inbox.propose(&discovery, &root)?;
+    wait_for_connection_label(&ctx, &mut app, "확인하고 연결")?;
     let output = connection_frame(&ctx, &mut app, vec![]);
     let labels: Vec<_> = visible_connection_labels(&output).collect();
-    assert!(labels.contains(&"설정 복사"));
-    assert!(labels.contains(&"아직 연결된 기록 폴더가 없습니다."));
+    assert!(labels.contains(&"AI로 설정하기"));
+    assert!(labels.contains(&"연결 요청"));
+    assert!(labels.contains(&"거절"));
+    assert!(labels.contains(&root.to_str().unwrap()));
     assert!(labels.iter().all(|text| !text.contains("Pinloom")));
 
-    click_connection_label(&ctx, &mut app, "기록 폴더 추가")?;
+    click_connection_label(&ctx, &mut app, "확인하고 연결")?;
+    wait_for(&mut app, |a| a.catalog.len() == 1)?;
+    assert_eq!(inbox.status(&request.id)?.status, RequestStatus::Connected);
+    click_connection_label(&ctx, &mut app, "설치 미리보기")?;
+    wait_for_connection_label(&ctx, &mut app, "적용할 설정")?;
+    let output = connection_frame(&ctx, &mut app, vec![]);
+    let labels: Vec<_> = visible_connection_labels(&output).collect();
+    assert!(labels.contains(&settings.to_str().unwrap()));
+    assert!(labels.contains(&"my-memory-setup · 저장"));
+    assert!(labels.iter().all(|text| !text.contains("keep-private")));
+    assert_eq!(fs::read(&settings)?, b"{\"credential\": \"keep-private\"}");
+
+    scroll_connections(&ctx, &mut app, -280.);
+    wait_for_connection_label(&ctx, &mut app, "설정 적용")?;
+    click_connection_label(&ctx, &mut app, "설정 적용")?;
+    scroll_connections(&ctx, &mut app, 400.);
+    wait_for_connection_label(&ctx, &mut app, "설정 준비 완료 · 클라이언트 재연결 필요")?;
+    let installed: serde_json::Value = serde_json::from_slice(&fs::read(&settings)?)?;
+    assert_eq!(installed["credential"], "keep-private");
+    assert_eq!(
+        installed["mcpServers"]["my-memory-setup"]["args"][4],
+        root.to_str().unwrap()
+    );
+    assert!(
+        home.join(".claude/skills/my-memory-setup/SKILL.md")
+            .is_file()
+    );
+    Ok(())
+}
+
+#[test]
+fn direct_connection_detects_supported_records_after_keyboard_input() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let base = temp.path().canonicalize()?;
+    let ctx = Context::default();
+    let mut app = synthetic_connection_app(&ctx, &base)?;
+    let root = base.join("manual");
+    fs::create_dir(&root)?;
+    let fixture = serde_json::json!({
+        "type": "user", "sessionId": "direct",
+        "message": {"role": "user", "content": "Manually collected fixture"}
+    });
+    wait_for_connection_label(&ctx, &mut app, "읽기 전용 MCP 설정")?;
+    click_connection_label(&ctx, &mut app, "직접 폴더 연결")?;
     wait_for_connection_label(&ctx, &mut app, "기록 폴더")?;
+    scroll_connections(&ctx, &mut app, -280.);
+    wait_for_connection_label(&ctx, &mut app, "형식 확인")?;
+    click_connection_label(&ctx, &mut app, "폴더의 절대 경로")?;
+    connection_frame(
+        &ctx,
+        &mut app,
+        vec![egui::Event::Text(root.display().to_string())],
+    );
+    click_connection_label(&ctx, &mut app, "형식 확인")?;
+    wait_for_connection_label(&ctx, &mut app, "확인할 기록이 없습니다.")?;
+
+    fs::write(root.join("conversation.jsonl"), format!("{fixture}\n"))?;
+    click_connection_label(&ctx, &mut app, "형식 확인")?;
+    wait_for_connection_label(&ctx, &mut app, "지원 형식 확인")?;
+    assert!(app.snapshot.as_ref().unwrap().sources.is_empty());
+    click_connection_label(&ctx, &mut app, "이 폴더 연결")?;
+    wait_for(&mut app, |a| a.catalog.len() == 1)?;
+    let sources = &app.snapshot.as_ref().unwrap().sources;
+    assert_eq!(sources.len(), 1);
+    assert_eq!(sources[0].provider, Provider::Claude);
+    assert_eq!(sources[0].path, root);
+    Ok(())
+}
+
+#[path = "../../tests/support/legacy_archive.rs"]
+mod legacy_fixture;
+
+#[test]
+fn connection_view_preserves_the_legacy_transcript() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let base = temp.path().canonicalize()?;
+    let data = base.join("archive");
+    let (session_id, message_id) = legacy_fixture::seed(&data)?;
+    let ctx = Context::default();
+    let mut app = synthetic_connection_app(&ctx, &base)?;
+    wait_for_connection_label(&ctx, &mut app, "AI로 설정하기")?;
+    wait_for(&mut app, |app| !app.messages.is_empty())?;
+    app.change_view(View::Records);
+    wait_for(&mut app, |app| !app.messages.is_empty())?;
+    assert_eq!(app.session.as_deref(), Some(session_id.as_str()));
+    assert_eq!(app.messages[0].id, message_id);
+    assert_eq!(app.messages[0].body, legacy_fixture::BODY);
+    assert!(
+        rendered_labels(&ctx, &mut app)
+            .iter()
+            .any(|line| line.contains(legacy_fixture::BODY.trim()))
+    );
+    app.change_view(View::Search);
+    app.text = legacy_fixture::QUERY.into();
+    app.refresh_search();
+    wait_for(&mut app, |app| !app.search_busy)?;
+    assert_eq!(app.hits[0].session.id, session_id);
     Ok(())
 }

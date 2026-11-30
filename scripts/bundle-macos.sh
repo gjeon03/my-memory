@@ -26,7 +26,8 @@ bundle_name='My Memory.app'
 bundle_id=local.mymemory.app
 executables='my-memory my-memory-cli my-memory-mcp'
 notice=THIRD-PARTY-NOTICES.md
-license=rmcp-3.12.0-LICENSE.txt
+licenses='rmcp-3.12.0-LICENSE.txt toml_edit-0.25.18-LICENSE-MIT.txt toml_writer-1.2.0-LICENSE-MIT.txt'
+skill=skills/my-memory-setup/SKILL.md
 llama_runtime=llama-b12774
 
 validate_directory() {
@@ -41,12 +42,15 @@ validate_bundle() {
   contents="$destination/Contents"
   macos="$contents/MacOS"
   resources="$contents/Resources"
-  for directory in "$destination" "$contents" "$macos" "$resources" "$resources/licenses" "$resources/$llama_runtime"; do
+  for directory in "$destination" "$contents" "$macos" "$resources" "$resources/licenses" "$resources/$llama_runtime" "$resources/skills" "$resources/skills/my-memory-setup"; do
     validate_directory "$directory"
   done
 
-  for path in "$contents/Info.plist" "$resources/$notice" "$resources/licenses/$license" "$resources/$llama_runtime/$notice"; do
+  for path in "$contents/Info.plist" "$resources/$notice" "$resources/$llama_runtime/$notice" "$resources/$skill"; do
     validate_optional_file "$path"
+  done
+  for license in $licenses; do
+    validate_optional_file "$resources/licenses/$license"
   done
   for name in $executables; do
     validate_optional_file "$macos/$name"
@@ -133,15 +137,19 @@ if [ -d "$bundle" ]; then
   validate_bundle "$staged_bundle"
 fi
 
-mkdir -p "$staged_macos" "$staged_resources/licenses"
+mkdir -p "$staged_macos" "$staged_resources/licenses" "$staged_resources/skills/my-memory-setup"
 for name in $executables; do
   install -m 755 "$release/$name" "$staging_dir/$name"
   mv -f "$staging_dir/$name" "$staged_macos/$name"
 done
 install -m 644 "$project_dir/docs/$notice" "$staging_dir/$notice"
 mv -f "$staging_dir/$notice" "$staged_resources/$notice"
-install -m 644 "$project_dir/docs/licenses/$license" "$staging_dir/$license"
-mv -f "$staging_dir/$license" "$staged_resources/licenses/$license"
+for license in $licenses; do
+  install -m 644 "$project_dir/docs/licenses/$license" "$staging_dir/$license"
+  mv -f "$staging_dir/$license" "$staged_resources/licenses/$license"
+done
+install -m 644 "$project_dir/resources/$skill" "$staging_dir/SKILL.md"
+mv -f "$staging_dir/SKILL.md" "$staged_resources/$skill"
 
 "$project_dir/scripts/provision-llama-macos.sh" "$staged_resources" >/dev/null
 

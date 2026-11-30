@@ -1,0 +1,513 @@
+use super::{mcp_connection::McpConnection, theme::*};
+use eframe::egui::{self, Button, Context, Label, TextEdit, Ui};
+use my_memory::bootstrap::{
+    self, AI_REQUEST, Applied, Client, InstallPreview, InstallReport, InstallSpec, RootStatus,
+    SERVER_NAMES,
+};
+use std::{
+    collections::BTreeSet,
+    ffi::OsString,
+    path::{Path, PathBuf},
+    sync::mpsc::{self, Receiver, TryRecvError},
+};
+
+pub(super) fn spawn<T: Send + 'static>(
+    ctx: &Context,
+    run: impl FnOnce() -> T + Send + 'static,
+) -> std::io::Result<Receiver<T>> {
+    let ctx = ctx.clone();
+    let (send, recv) = mpsc::channel();
+    std::thread::Builder::new()
+        .name("my-memory-connection".into())
+        .spawn(move || {
+            let _ = send.send(run());
+            ctx.request_repaint();
+        })?;
+    Ok(recv)
+}
+
+#[derive(Clone)]
+struct Paths {
+    home: PathBuf,
+    claude_home: String,
+    codex_home: String,
+    config: String,
+    skills: String,
+    archive: PathBuf,
+    mcp: Option<PathBuf>,
+    search_path: OsString,
+    extra: Vec<String>,
+    excluded: BTreeSet<PathBuf>,
+}
+
+impl Paths {
+    fn settings(&self, client: Client) -> (PathBuf, PathBuf) {
+        client.settings(
+            &self.home,
+            Path::new(&self.claude_home),
+            Path::new(&self.codex_home),
+        )
+    }
+
+    fn set_defaults(&mut self, client: Client) {
+        let (config, skills) = self.settings(client);
+        self.config = config.to_string_lossy().into_owned();
+        self.skills = skills.to_string_lossy().into_owned();
+    }
+}
+
+struct Inspection {
+    executable: Option<PathBuf>,
+    archive: PathBuf,
+    roots: Vec<(PathBuf, RootStatus)>,
+    manual: McpConnection,
+}
+
+enum Outcome {
+    Inspected(Inspection),
+    Previewed(Box<anyhow::Result<InstallPreview>>),
+    Applied(InstallReport, Option<String>),
+}
+
+pub(super) struct SetupUi {
+    paths: Paths,
+    client: Client,
+    edit_paths: bool,
+    inspect_needed: bool,
+    inspection: Option<Inspection>,
+    preview: Option<InstallPreview>,
+    progress: Option<Receiver<Outcome>>,
+    report: Option<InstallReport>,
+    error: Option<String>,
+}
+
+impl SetupUi {
+    pub(super) fn new(archive: &Path) -> Self {
+        let path_env = |var| std::env::var_os(var).map(PathBuf::from);
+        let home = path_env("HOME").unwrap_or_default();
+        let claude = path_env("CLAUDE_CONFIG_DIR").unwrap_or_else(|| home.join(".claude"));
+        let codex = path_env("CODEX_HOME").unwrap_or_else(|| home.join(".codex"));
+        let mcp = std::env::current_exe()
+            .ok()
+            .and_then(|path| bootstrap::sibling_mcp(&path));
+        Self::with_paths(
+            home,
+            claude,
+            codex,
+            archive.to_owned(),
+            mcp,
+            std::env::var_os("PATH").unwrap_or_default(),
+        )
+    }
+
+    pub(super) fn with_paths(
+        home: PathBuf,
+        claude: PathBuf,
+        codex: PathBuf,
+        archive: PathBuf,
+        mcp: Option<PathBuf>,
+        search_path: OsString,
+    ) -> Self {
+        let client = Client::Claude;
+        let mut paths = Paths {
+            home,
+            claude_home: claude.to_string_lossy().into_owned(),
+            codex_home: codex.to_string_lossy().into_owned(),
+            config: String::new(),
+            skills: String::new(),
+            archive,
+            mcp,
+            search_path,
+            extra: Vec::new(),
+            excluded: BTreeSet::new(),
+        };
+        paths.set_defaults(client);
+        Self {
+            paths,
+            client,
+            edit_paths: false,
+            inspect_needed: true,
+            inspection: None,
+            preview: None,
+            progress: None,
+            report: None,
+            error: None,
+        }
+    }
+
+    pub(super) fn home(&self) -> Option<&Path> {
+        self.paths.home.is_absolute().then_some(&self.paths.home)
+    }
+
+    fn launch(&mut self, ctx: &Context, work: impl FnOnce() -> Outcome + Send + 'static) {
+        match spawn(ctx, work) {
+            Ok(receiver) => self.progress = Some(receiver),
+            Err(_) => {
+                self.error = Some("백그라운드 작업을 시작할 수 없습니다. 다시 시도하세요.".into())
+            }
+        }
+    }
+
+    fn inspect(&mut self, ctx: &Context) {
+        let paths = self.paths.clone();
+        let client = self.client;
+        self.inspect_needed = false;
+        self.launch(ctx, move || {
+            let archive = paths.archive.canonicalize().unwrap_or(paths.archive);
+            let home = paths.home.is_absolute().then_some(paths.home.as_path());
+            let roots = bootstrap::default_roots(
+                Path::new(&paths.claude_home),
+                Path::new(&paths.codex_home),
+            )
+            .into_iter()
+            .map(|path| {
+                let status = bootstrap::root_status(&path, &archive, home);
+                (path, status)
+            })
+            .collect();
+            let executable = client.executable(&paths.search_path);
+            let manual = McpConnection::inspect(paths.mcp, &archive);
+            Outcome::Inspected(Inspection {
+                executable,
+                archive,
+                roots,
+                manual,
+            })
+        });
+    }
+
+    fn poll(&mut self) {
+        let Some(job) = &self.progress else { return };
+        let result = job.try_recv();
+        if matches!(result, Err(TryRecvError::Empty)) {
+            return;
+        }
+        self.progress = None;
+        match result {
+            Ok(Outcome::Inspected(inspection)) => self.inspection = Some(inspection),
+            Ok(Outcome::Previewed(result)) => match *result {
+                Ok(preview) => self.preview = Some(preview),
+                Err(error) => self.error = Some(error.to_string()),
+            },
+            Ok(Outcome::Applied(report, error)) => {
+                self.report = Some(report);
+                self.error = error;
+            }
+            Err(_) => {
+                self.error =
+                    Some("백그라운드 작업이 끝나지 않았습니다. 경로를 다시 확인하세요.".into())
+            }
+        }
+    }
+
+    fn invalidate(&mut self) {
+        self.preview = None;
+        self.report = None;
+        self.error = None;
+    }
+
+    fn request_preview(&mut self, ctx: &Context) {
+        self.invalidate();
+        let Some(inspection) = &self.inspection else {
+            return;
+        };
+        let Some(mcp_executable) = self.paths.mcp.clone() else {
+            self.error = Some("앱과 같은 폴더의 MCP 실행 파일을 확인하세요.".into());
+            return;
+        };
+        let mut roots: Vec<_> = inspection
+            .roots
+            .iter()
+            .filter(|(path, status)| {
+                *status == RootStatus::Available && !self.paths.excluded.contains(path)
+            })
+            .map(|(path, _)| path.clone())
+            .collect();
+        roots.extend(
+            self.paths
+                .extra
+                .iter()
+                .filter(|path| !path.is_empty())
+                .map(PathBuf::from),
+        );
+        if roots.is_empty() {
+            self.error = Some("사용 가능한 기본 폴더가 없습니다. 탐색 폴더를 추가하세요.".into());
+            return;
+        }
+        let spec = InstallSpec {
+            client: self.client,
+            home: self.paths.home.clone(),
+            config: PathBuf::from(&self.paths.config),
+            skills: PathBuf::from(&self.paths.skills),
+            mcp_executable,
+            archive: inspection.archive.clone(),
+            roots,
+        };
+        self.launch(ctx, move || {
+            Outcome::Previewed(Box::new(bootstrap::preview(spec)))
+        });
+    }
+
+    fn apply(&mut self, ctx: &Context) {
+        if let Some(preview) = self.preview.take() {
+            self.launch(ctx, move || match bootstrap::apply(&preview) {
+                Ok(report) => Outcome::Applied(report, None),
+                Err(failure) => Outcome::Applied(failure.report, Some(failure.message)),
+            });
+        }
+    }
+
+    pub(super) fn show(&mut self, ui: &mut Ui) {
+        self.poll();
+        if self.inspect_needed && self.progress.is_none() {
+            self.inspect(ui.ctx());
+        }
+        frame(CANVAS, 12, 12)
+            .stroke(egui::Stroke::new(1., BORDER))
+            .corner_radius(5.)
+            .show(ui, |ui| {
+                ui.label(title("AI로 설정하기"));
+                ui.label("AI가 허용한 폴더에서 기록 형식을 확인하고 연결을 제안합니다. 보관은 앱에서 확인한 뒤 시작합니다.");
+                ui.add_enabled_ui(self.progress.is_none(), |ui| {
+                    self.show_paths(ui);
+                    self.show_roots(ui);
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.add_enabled(self.inspection.is_some(), Button::new("설치 미리보기")).clicked() {
+                            self.request_preview(ui.ctx());
+                        }
+                        if ui.button("AI 요청 복사").clicked() {
+                            ui.ctx().copy_text(AI_REQUEST.into());
+                        }
+                    });
+                });
+                ui.label(small("설정을 적용한 뒤 AI 클라이언트를 다시 시작하거나 MCP를 다시 연결하고, 복사한 요청을 보내세요."));
+                if self.progress.is_some() {
+                    ui.label(small("확인하는 중…"));
+                }
+                if let Some(preview) = &self.preview
+                    && show_preview(ui, preview)
+                {
+                    self.apply(ui.ctx());
+                }
+                if let Some(report) = &self.report {
+                    ui.label(small(format!(
+                        "클라이언트 설정 {} · 설정 스킬 {}",
+                        apply_status(report.config), apply_status(report.skill)
+                    )));
+                    if let Some(backup) = &report.backup {
+                        ui.label("복원용 설정 백업");
+                        path_label(ui, backup);
+                    }
+                    if self.error.is_none() {
+                        ui.colored_label(GREEN, "설정 준비 완료 · 클라이언트 재연결 필요");
+                    }
+                }
+                if let Some(error) = &self.error {
+                    ui.add(Label::new(egui::RichText::new(error).color(RED)).wrap());
+                }
+            });
+    }
+
+    fn show_paths(&mut self, ui: &mut Ui) {
+        let selected = self.client;
+        let mut recheck = false;
+        ui.horizontal_wrapped(|ui| {
+            for client in [Client::Claude, Client::Codex] {
+                ui.selectable_value(&mut self.client, client, client.label());
+            }
+            if ui.button("경로 설정").clicked() {
+                self.edit_paths = !self.edit_paths;
+            }
+            if ui.small_button("경로 다시 확인").clicked() {
+                recheck = true;
+            }
+        });
+        if selected != self.client {
+            self.paths.set_defaults(self.client);
+            recheck = true;
+        }
+        if self.edit_paths {
+            let previous = self.paths.settings(self.client);
+            let homes_changed = path_edit(ui, "Claude Code 기록 홈", &mut self.paths.claude_home)
+                | path_edit(ui, "Codex 기록 홈", &mut self.paths.codex_home);
+            if homes_changed {
+                let (config, skills) = self.paths.settings(self.client);
+                if self.paths.config == previous.0.to_string_lossy() {
+                    self.paths.config = config.to_string_lossy().into_owned();
+                }
+                if self.paths.skills == previous.1.to_string_lossy() {
+                    self.paths.skills = skills.to_string_lossy().into_owned();
+                }
+                self.invalidate();
+                self.inspection = None;
+            }
+            if path_edit(ui, "클라이언트 설정 파일", &mut self.paths.config)
+                | path_edit(ui, "스킬 상위 폴더", &mut self.paths.skills)
+            {
+                self.invalidate();
+            }
+            if self.client == Client::Claude {
+                ui.label(small(
+                    "사용자 지정 Claude 프로필은 설정 파일 경로도 확인하세요.",
+                ));
+            }
+        }
+        if recheck {
+            self.invalidate();
+            self.inspection = None;
+            self.inspect(ui.ctx());
+        }
+        if let Some(inspection) = &self.inspection {
+            if let Some(path) = &inspection.executable {
+                ui.label(small("PATH에서 클라이언트 실행 파일 확인"));
+                path_label(ui, path);
+            } else {
+                ui.label(small(
+                    "앱의 PATH에서 클라이언트 실행 파일을 찾지 못했습니다.",
+                ));
+            }
+        } else if self.progress.is_none() {
+            ui.label(small("기록 홈을 바꿨다면 경로 다시 확인을 선택하세요."));
+        }
+    }
+
+    fn show_roots(&mut self, ui: &mut Ui) {
+        let mut changed = false;
+        if let Some(inspection) = &self.inspection {
+            ui.label(small("기본 탐색 폴더"));
+            for (path, status) in &inspection.roots {
+                ui.horizontal_wrapped(|ui| {
+                    if *status == RootStatus::Available {
+                        let mut include = !self.paths.excluded.contains(path);
+                        if ui.checkbox(&mut include, "포함").changed() {
+                            if include {
+                                self.paths.excluded.remove(path);
+                            } else {
+                                self.paths.excluded.insert(path.clone());
+                            }
+                            changed = true;
+                        }
+                        ui.add(
+                            Label::new(small(path.display().to_string()))
+                                .wrap()
+                                .selectable(true),
+                        );
+                    } else {
+                        let status = if *status == RootStatus::Missing {
+                            "폴더 없음"
+                        } else {
+                            "사용 불가"
+                        };
+                        ui.add(
+                            Label::new(small(format!("{status} · {}", path.display())))
+                                .wrap()
+                                .selectable(true),
+                        );
+                    }
+                });
+            }
+        }
+        let mut remove = None;
+        for (i, path) in self.paths.extra.iter_mut().enumerate() {
+            ui.horizontal_wrapped(|ui| {
+                changed |= ui
+                    .add(
+                        TextEdit::singleline(path)
+                            .hint_text("추가 탐색 폴더의 절대 경로")
+                            .desired_width((ui.available_width() - 69.).clamp(90., 520.)),
+                    )
+                    .changed();
+                if ui.small_button("빼기").clicked() {
+                    remove = Some(i);
+                }
+            });
+        }
+        if let Some(i) = remove {
+            self.paths.extra.remove(i);
+            changed = true;
+        }
+        if ui
+            .add_enabled(self.paths.extra.len() < 125, Button::new("탐색 폴더 추가"))
+            .clicked()
+        {
+            self.paths.extra.push(String::new());
+            changed = true;
+        }
+        if changed {
+            self.invalidate();
+        }
+    }
+
+    pub(super) fn manual(&self, ui: &mut Ui) {
+        if let Some(inspection) = &self.inspection {
+            inspection.manual.show(ui);
+        } else {
+            McpConnection::default().show(ui);
+        }
+    }
+}
+
+fn path_edit(ui: &mut Ui, caption: &str, value: &mut String) -> bool {
+    ui.label(caption);
+    ui.add(TextEdit::singleline(value).desired_width(ui.available_width().min(600.)))
+        .changed()
+}
+
+pub(super) fn path_label(ui: &mut Ui, path: &Path) {
+    ui.add(
+        Label::new(path.display().to_string())
+            .wrap()
+            .selectable(true),
+    );
+}
+
+fn apply_status(status: Applied) -> &'static str {
+    match status {
+        Applied::Pending => "미적용",
+        Applied::AlreadyCurrent => "이미 준비됨",
+        Applied::Written => "저장됨",
+    }
+}
+
+fn show_preview(ui: &mut Ui, preview: &InstallPreview) -> bool {
+    ui.separator();
+    ui.strong("적용할 설정");
+    ui.label("클라이언트 설정 파일");
+    path_label(ui, preview.config());
+    ui.label(if preview.will_install_skill() {
+        "설치할 스킬"
+    } else {
+        "이미 설치된 스킬"
+    });
+    path_label(ui, preview.skill());
+    for (i, name) in SERVER_NAMES.iter().enumerate() {
+        let state = if preview.entry_changes()[i] {
+            "저장"
+        } else {
+            "이미 준비됨"
+        };
+        ui.strong(format!("{name} · {state}"));
+        let entry = &preview.entries()[i];
+        ui.add(Label::new(&entry.command).wrap().selectable(true));
+        ui.add(
+            Label::new(small(
+                serde_json::to_string(&entry.args).unwrap_or_default(),
+            ))
+            .wrap()
+            .selectable(true),
+        );
+    }
+    ui.label("설정 도구의 읽기 범위");
+    for root in preview.roots() {
+        path_label(ui, root);
+    }
+    ui.label(small("위 폴더와 하위 폴더에서 어댑터가 지원하는 형식을 확인합니다. 조회 도구는 선택한 보관소를 읽습니다."));
+    if preview.will_back_up() {
+        ui.label(small("적용 전에 기존 설정 파일의 복원용 사본을 같은 폴더에 사용자 전용 권한(0600)으로 저장합니다."));
+    } else if preview.entry_changes().contains(&true) {
+        ui.label(small(
+            "새 설정 파일을 만들므로 백업할 기존 설정이 없습니다.",
+        ));
+    }
+    primary(ui, "설정 적용").clicked()
+}

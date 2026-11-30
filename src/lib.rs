@@ -1,5 +1,6 @@
 mod adapters;
 mod archive;
+pub mod bootstrap;
 pub mod cli;
 mod ingest;
 pub mod mcp;

@@ -4,6 +4,7 @@ mod mcp_connection;
 mod records;
 mod search;
 mod semantic_search;
+mod setup;
 mod theme;
 
 use anyhow::Result;
@@ -13,7 +14,11 @@ use my_memory::runtime::{
 };
 use my_memory::{Message, Provider, Session, SessionFilter};
 use semantic_search::SearchUi;
-use std::{collections::BTreeMap, ops::Range, path::Path};
+use std::{
+    collections::BTreeMap,
+    ops::Range,
+    path::{Path, PathBuf},
+};
 use theme::*;
 
 const PAGE: usize = 25;
@@ -57,7 +62,8 @@ pub struct MemoryApp {
     from_search: bool,
     focus_search: bool,
     registration: connections::Registration,
-    mcp_connection: mcp_connection::McpConnection,
+    setup: setup::SetupUi,
+    data_dir: PathBuf,
 }
 
 impl MemoryApp {
@@ -93,7 +99,8 @@ impl MemoryApp {
             from_search: false,
             focus_search: false,
             registration: Default::default(),
-            mcp_connection: mcp_connection::McpConnection::new(data_dir),
+            setup: setup::SetupUi::new(data_dir),
+            data_dir: data_dir.to_owned(),
         };
         app.request(Query::Catalog);
         Ok(app)
