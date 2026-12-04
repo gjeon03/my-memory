@@ -39,16 +39,27 @@ pub fn lock_writer(data_dir: &Path) -> Result<File> {
 
 impl Archive {
     pub fn open_read_only(data_dir: &Path) -> Result<Self> {
+        Self::read_only(data_dir, false)
+    }
+
+    pub(crate) fn read_only(data_dir: &Path, nofollow: bool) -> Result<Self> {
         ensure!(
             !data_dir.as_os_str().is_empty(),
             "explicit data directory required"
         );
         let path = data_dir.join("archive.sqlite3");
-        let db = Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        let mut flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY;
+        if nofollow {
+            flags.insert(rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW);
+        }
+        let db = Connection::open_with_flags(&path, flags)
             .with_context(|| format!("cannot read archive {}", path.display()))?;
         db.busy_timeout(Duration::from_secs(5))?;
         let version: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
-        ensure!(version == 1, "unsupported archive schema version {version}");
+        ensure!(
+            matches!(version, 1 | 2),
+            "unsupported archive schema version {version}"
+        );
         Ok(Self { db })
     }
     pub fn open(data_dir: &Path) -> Result<Self> {
@@ -64,13 +75,13 @@ impl Archive {
         db.busy_timeout(Duration::from_secs(5))?;
         let version: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
         ensure!(
-            matches!(version, 0 | 1),
+            (0..=2).contains(&version),
             "unsupported archive schema version {version}"
         );
         db.pragma_update(None, "foreign_keys", true)?;
         db.pragma_update(None, "journal_mode", "WAL")?;
         db.pragma_update(None, "synchronous", "FULL")?;
-        if version == 0 {
+        if version < 2 {
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let current: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
             match current {
@@ -85,8 +96,11 @@ impl Archive {
                     );
                     tx.execute_batch(include_str!("schema.sql"))?;
                 }
-                1 => (),
+                1 | 2 => (),
                 _ => anyhow::bail!("unsupported archive schema version {current}"),
+            }
+            if current < 2 {
+                tx.execute_batch(include_str!("schema-v2.sql"))?;
             }
             tx.commit()?;
         }
@@ -100,8 +114,18 @@ impl Archive {
             "source must not be a symlink"
         );
         let path = path.canonicalize()?;
+        Self::add_source_at_path(&self.db, provider, &path)
+    }
+
+    // Verified discovery paths already have descriptor-checked components. Resolving
+    // them again here would follow a symlink introduced after validation.
+    pub(crate) fn add_source_at_path(
+        db: &Connection,
+        provider: Provider,
+        path: &Path,
+    ) -> Result<i64> {
         let path = path.to_str().context("source path must be valid UTF-8")?;
-        let id = self.db.query_row(
+        let id = db.query_row(
             "INSERT INTO source(provider,path) VALUES(?1,?2)
              ON CONFLICT(provider,path) DO UPDATE SET path=excluded.path RETURNING id",
             params![provider.as_str(), path],

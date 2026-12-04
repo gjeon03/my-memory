@@ -24,7 +24,7 @@ fn main() -> Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("My Memory")
-            .with_inner_size([1320.0, 810.0])
+            .with_inner_size([1360.0, 860.0])
             .with_min_inner_size([640.0, 450.0]),
         centered: true,
         ..Default::default()

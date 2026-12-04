@@ -131,24 +131,62 @@ fn missing_root_recovers_on_manual_reconcile_and_keeps_archive() -> Result<()> {
 fn registration_requires_a_real_source_and_empty_archive_stays_empty() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let data = temp.path().join("archive");
-    let root = temp.path().join("explicit");
+    let root = temp.path().canonicalize()?.join("explicit");
     fs::create_dir(&root)?;
     append(&root, "opted in")?;
     let runtime = Runtime::start(&data, || {})?;
     snapshot(&runtime, |s| s.sources.is_empty())?;
     ensure!(query_count(&runtime, "opted in", 1)? == 0);
-    runtime.command(Command::Register(Provider::Claude, root.join("absent")))?;
-    let end = Instant::now() + WAIT;
-    loop {
-        if let Event::Error(e) = runtime
-            .events
-            .recv_timeout(end.saturating_duration_since(Instant::now()))?
-        {
-            ensure!(e.contains("existing directory"));
-            break;
+    let absent = root.join("absent");
+    let inspect = |path: &Path| my_memory::sources::inspect_folder(path, &data, None);
+    assert!(inspect(&absent)?.candidate.is_none());
+    fs::create_dir(&absent)?;
+    append(&absent, "unavailable fixture")?;
+    let unavailable = inspect(&absent)?.candidate.unwrap();
+    fs::rename(&absent, temp.path().join("unavailable"))?;
+    let register = |candidate| -> Result<Result<(), String>> {
+        runtime.command(Command::Register(candidate))?;
+        let deadline = Instant::now() + WAIT;
+        loop {
+            match runtime
+                .events
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))?
+            {
+                Event::RegistrationFinished(result) => return Ok(result),
+                Event::Error(error) => bail!("unexpected writer error: {error}"),
+                _ => (),
+            }
         }
-    }
-    runtime.command(Command::Register(Provider::Claude, root))?;
+    };
+    let error = register(unavailable)?.unwrap_err();
+    ensure!(error.contains("형식 확인을 다시 눌러 주세요") && error.contains("No such file"));
+
+    let inspected = inspect(&root)?.candidate.unwrap();
+    let session = root.join("example.jsonl");
+    let original = fs::read(&session)?;
+    fs::write(
+        &session,
+        "{\"type\":\"session_meta\",\"payload\":{\"id\":\"synthetic\"}}\n",
+    )?;
+    ensure!(
+        register(inspected)?
+            .unwrap_err()
+            .contains("source format changed")
+    );
+
+    let excluded = data.canonicalize()?.join("inside-archive");
+    fs::create_dir(&excluded)?;
+    append(&excluded, "excluded fixture")?;
+    let different_archive = temp.path().join("other-archive");
+    let outside_scope = my_memory::sources::inspect_folder(&excluded, &different_archive, None)?;
+    ensure!(
+        register(outside_scope.candidate.unwrap())?
+            .unwrap_err()
+            .contains("outside the archive")
+    );
+    ensure!(Archive::open_read_only(&data)?.sources()?.is_empty());
+    fs::write(&session, original)?;
+    register(inspect(&root)?.candidate.unwrap())?.map_err(anyhow::Error::msg)?;
     snapshot(&runtime, |s| {
         s.sources.len() == 1 && s.sources[0].session_count == 1
     })?;

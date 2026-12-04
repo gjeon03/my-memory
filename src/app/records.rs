@@ -3,7 +3,7 @@ use eframe::egui::{
 };
 
 use super::{MemoryApp, PAGE, View, theme::*};
-use my_memory::{Session, runtime::QueryKind};
+use my_memory::{Provider, Session, runtime::QueryKind};
 use std::ops::Range;
 
 pub(super) fn reference(session: &str, seq: Option<usize>) -> String {
@@ -71,15 +71,16 @@ fn render_part(
         if let Some(range) = highlight {
             let normal = egui::TextFormat {
                 font_id: if code {
-                    egui::FontId::monospace(14.)
+                    egui::FontId::monospace(13.)
                 } else {
-                    egui::FontId::proportional(16.)
+                    egui::FontId::proportional(14.)
                 },
                 color: INK,
+                line_height: Some(if code { 19.5 } else { 21. }),
                 ..Default::default()
             };
             let mark = egui::TextFormat {
-                background: Color32::from_rgb(255, 211, 175),
+                background: MATCH,
                 ..normal.clone()
             };
             let mut job = egui::text::LayoutJob::default();
@@ -101,17 +102,19 @@ fn render_part(
             )
         } else {
             let text = if code {
-                RichText::new(text).monospace().size(14.)
+                RichText::new(text)
+                    .monospace()
+                    .size(13.)
+                    .line_height(Some(19.5))
             } else {
-                RichText::new(text).size(16.)
+                RichText::new(text).size(14.).line_height(Some(21.))
             };
             ui.add(Label::new(text).wrap().selectable(true));
             None
         }
     };
     if code {
-        frame(SIDE, 10, 9)
-            .corner_radius(4.)
+        card(PAPER, 12, 8)
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 render(ui)
@@ -124,33 +127,123 @@ fn render_part(
 
 impl MemoryApp {
     pub(super) fn records(&mut self, ui: &mut Ui, width: f32) {
+        let compact = width < 940.;
+        if self.catalog_ready
+            && self.catalog.is_empty()
+            && !self.query_errors.contains_key(&QueryKind::Catalog)
+        {
+            CentralPanel::default()
+                .frame(frame(CANVAS, 24, 16))
+                .show(ui, |ui| {
+                    if compact {
+                        self.filter_controls(ui);
+                    }
+                    self.empty_archive(ui);
+                });
+            return;
+        }
         Panel::left("session_list")
             .resizable(true)
-            .default_size(if width < 940. { 190. } else { 245. })
-            .size_range(165.0..=width.min(1280.) * 0.28)
+            .default_size(if compact { 190. } else { 302. })
+            .size_range(165.0..=width * 0.30)
             .frame(frame(PAPER, 0, 0))
-            .show(ui, |ui| self.list(ui, width < 940.));
+            .show(ui, |ui| self.list(ui, compact));
         if width >= 1210. && self.session.is_some() {
             Panel::right("session_info")
                 .resizable(true)
-                .default_size(208.)
-                .size_range(165.0..=235.)
-                .frame(frame(PAPER, 16, 18))
+                .default_size(260.)
+                .size_range(190.0..=320.)
+                .frame(frame(PAPER, 20, 16))
                 .show(ui, |ui| self.details(ui));
         }
         CentralPanel::default()
-            .frame(frame(CANVAS, 12, 16))
+            .frame(frame(CANVAS, 24, 16))
             .show(ui, |ui| self.transcript(ui));
     }
 
+    fn empty_archive(&mut self, ui: &mut Ui) {
+        ui.add_space(((ui.available_height() - 148.) / 2.).max(0.));
+        ui.vertical_centered(|ui| {
+            let Some(snapshot) = &self.snapshot else {
+                ui.label(title("보관소 여는 중"));
+                return;
+            };
+            if snapshot.sources.is_empty() {
+                ui.label(semibold("첫 기록 폴더를 연결하세요", 20.));
+                ui.add_space(3.);
+                ui.label(
+                    RichText::new("Claude Code와 Codex의 대화를 이 Mac에 보관합니다.")
+                        .color(SECONDARY),
+                );
+                ui.add_space(10.);
+                ui.allocate_ui_with_layout(
+                    egui::vec2(ui.available_width(), 32.),
+                    egui::Layout::left_to_right(Align::Center),
+                    |ui| {
+                        let button_width = |label: &str| {
+                            ui.painter()
+                                .layout_no_wrap(
+                                    label.to_owned(),
+                                    egui::FontId::proportional(13.),
+                                    INK,
+                                )
+                                .size()
+                                .x
+                        };
+                        let buttons =
+                            button_width("AI로 설정하기") + button_width("직접 폴더 연결") + 56.;
+                        ui.add_space(((ui.available_width() - buttons) * 0.5).max(0.));
+                        if primary(ui, "AI로 설정하기").clicked() {
+                            self.setup.open();
+                            self.change_view(View::Connections);
+                        }
+                        if ui
+                            .add(egui::Button::new("직접 폴더 연결").min_size(egui::vec2(0., 32.)))
+                            .clicked()
+                        {
+                            self.registration.open_form();
+                            self.change_view(View::Connections);
+                        }
+                    },
+                );
+            } else {
+                ui.label(semibold("아직 보관된 대화가 없습니다", 20.));
+                ui.label(small(format!(
+                    "기록 폴더 {}곳 연결됨 · {}",
+                    snapshot.sources.len(),
+                    self.status().0
+                )));
+                if ui.button("연결 상태 보기").clicked() {
+                    self.change_view(View::Connections);
+                }
+            }
+        });
+    }
+
     fn list(&mut self, ui: &mut Ui, compact: bool) {
-        frame(PAPER, 13, 13).show(ui, |ui| {
-            ui.label(title("기록"));
+        frame(PAPER, 16, 12).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(title("기록"));
+                if self.catalog_ready && !self.query_errors.contains_key(&QueryKind::Catalog) {
+                    ui.label(small(format!("세션 {}개", self.filtered().count())));
+                }
+            });
             if compact {
                 self.filter_controls(ui);
-            }
-            if self.catalog_ready && !self.query_errors.contains_key(&QueryKind::Catalog) {
-                ui.label(small(format!("세션 {}개", self.filtered().count())));
+            } else {
+                ui.horizontal(|ui| {
+                    for (value, label) in [
+                        (None, "전체"),
+                        (Some(Provider::Claude), "Claude Code"),
+                        (Some(Provider::Codex), "Codex"),
+                    ] {
+                        if chip(ui, self.filter.provider == value, label).clicked() {
+                            self.filter.provider = value;
+                            self.filters_changed();
+                        }
+                    }
+                });
             }
         });
         ui.separator();
@@ -189,16 +282,11 @@ impl MemoryApp {
                 ui.spacing_mut().item_spacing.y = 0.;
                 for s in visible.into_iter().skip(page * PAGE).take(PAGE) {
                     let selected = self.session.as_ref() == Some(&s.id);
-                    let row = frame(if selected { PEACH } else { PAPER }, 13, 13)
+                    let row = frame(if selected { PEACH } else { PAPER }, 18, 12)
                         .show(ui, |ui| {
                             ui.set_min_width(ui.available_width());
-                            ui.spacing_mut().item_spacing.y = 5.;
-                            ui.add(
-                                Label::new(
-                                    RichText::new(shortened(&s.title, 100)).strong().size(15.),
-                                )
-                                .truncate(),
-                            );
+                            ui.spacing_mut().item_spacing.y = 4.;
+                            ui.add(Label::new(semibold(shortened(&s.title, 100), 13.)).truncate());
                             if s.conflict {
                                 ui.label(small(conflict_label(s)).color(ORANGE));
                             }
@@ -211,9 +299,10 @@ impl MemoryApp {
                                 .truncate(),
                             );
                             ui.add(
-                                Label::new(small(
-                                    s.project.as_deref().unwrap_or("프로젝트 미기록"),
-                                ))
+                                Label::new(
+                                    mono(s.project.as_deref().unwrap_or("프로젝트 미기록"))
+                                        .color(MUTED),
+                                )
                                 .truncate(),
                             );
                         })
@@ -273,15 +362,17 @@ impl MemoryApp {
             ("최근 발언", s.updated_at.as_deref().unwrap_or("미기록")),
         ] {
             ui.add_space(7.);
-            ui.label(small(key));
-            ui.add(Label::new(value).wrap().selectable(true));
+            ui.label(caption(key));
+            let text = if key == "도구" {
+                medium(value, 13.)
+            } else {
+                mono(value)
+            };
+            ui.add(Label::new(text).wrap().selectable(true));
         }
         if s.conflict {
             ui.colored_label(ORANGE, "같은 원본 ID에 다른 이력이 있습니다.");
         }
-        ui.add_space(16.);
-        ui.separator();
-        ui.label(small("세션 정리 · 주제 연결은 후속 단계에서 제공됩니다."));
     }
     fn transcript(&mut self, ui: &mut Ui) {
         if self.from_search && ui.button("‹  검색 결과로 돌아가기").clicked() {
@@ -298,20 +389,10 @@ impl MemoryApp {
                 ui.label(title("세션 목록 여는 중"));
                 return;
             }
-            ui.label(title(if self.snapshot.is_none() {
-                "보관소 여는 중"
-            } else {
-                "보관된 대화가 없습니다"
-            }));
-            if self.snapshot.is_some() {
-                if self.snapshot.as_ref().is_some_and(|s| s.sources.is_empty()) {
-                    ui.label("Claude Code 또는 Codex 기록 폴더를 연결해 시작하세요.");
-                    if primary(ui, "기록 폴더 연결").clicked() {
-                        self.change_view(View::Connections);
-                    }
-                } else {
-                    ui.label(small("연결 상태와 선택한 필터를 확인하세요."));
-                }
+            ui.label(title("선택한 필터에 맞는 세션이 없습니다"));
+            if ui.button("필터 초기화").clicked() {
+                self.filter = Default::default();
+                self.filters_changed();
             }
             return;
         };
@@ -359,10 +440,12 @@ impl MemoryApp {
                 }
             });
         }
+        ui.add_space(8.);
         ScrollArea::vertical()
             .id_salt(("transcript", &s.id, self.offset))
             .auto_shrink([false, false])
             .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 20.;
                 for m in &self.messages {
                     let is_target = self.target == Some(m.sequence);
                     let matched = self
@@ -376,22 +459,25 @@ impl MemoryApp {
                         } else {
                             Color32::TRANSPARENT
                         },
-                        10,
-                        9,
+                        if is_target { 10 } else { 0 },
+                        if is_target { 8 } else { 0 },
                     )
-                    .corner_radius(5.)
+                    .corner_radius(8.)
                     .stroke(if is_target {
                         Stroke::new(1., ORANGE)
                     } else {
                         Stroke::NONE
                     });
                     let response = block.show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 4.;
                         ui.set_min_width(ui.available_width());
                         ui.horizontal_wrapped(|ui| {
-                            ui.label(small(role(&m.role, s.provider)).strong());
+                            ui.label(caption(role(&m.role, s.provider)));
                             if let Some(ts) = &m.timestamp {
-                                ui.label(small(ts.get(11..16).unwrap_or(ts)))
-                                    .on_hover_text(ts);
+                                ui.label(
+                                    mono_medium(ts.get(11..16).unwrap_or(ts), 11.).color(MUTED),
+                                )
+                                .on_hover_text(ts);
                             }
                             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                                 if ui

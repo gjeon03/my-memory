@@ -6,12 +6,12 @@ use std::sync::{Arc, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 
 use crate::{
-    Archive, CollectionReport, Message, Provider, SearchHit, Session, SessionFilter, Source,
-    lock_writer,
+    Archive, CollectionReport, Message, SearchHit, Session, SessionFilter, Source, lock_writer,
+    sources::InspectedSource,
 };
 
 const DEBOUNCE: Duration = Duration::from_millis(350);
@@ -19,7 +19,8 @@ const MAX_BURST: Duration = Duration::from_secs(2);
 const FALLBACK: Duration = Duration::from_secs(300);
 
 pub enum Command {
-    Register(Provider, PathBuf),
+    Register(InspectedSource),
+    ReviewSourceRequest { id: String, accept: bool },
     SetEnabled(i64, bool),
     Rescan,
 }
@@ -27,6 +28,8 @@ pub enum Command {
 enum Wake {
     Command(Command),
     Changed,
+    InboxChanged,
+    InboxWatchError,
     WatchError(String),
     Stop,
 }
@@ -126,6 +129,8 @@ pub enum Answer {
 #[derive(Clone, Default)]
 pub struct Snapshot {
     pub sources: Vec<Source>,
+    pub source_requests: Vec<crate::setup::SourceRequest>,
+    pub setup_errors: Vec<String>,
     pub watching: HashSet<PathBuf>,
     pub watch_errors: BTreeMap<PathBuf, String>,
     pub reports: HashMap<i64, CollectionReport>,
@@ -134,6 +139,7 @@ pub struct Snapshot {
 pub enum Event {
     Collecting,
     Collected(Snapshot),
+    RegistrationFinished(Result<(), String>),
     Error(String),
     Answer {
         generation: u64,
@@ -307,6 +313,12 @@ fn relevant_event(event: &notify::Event, data_dir: &Path) -> bool {
 }
 
 struct Collector {
+    inbox: Option<crate::setup::Inbox>,
+    inbox_watcher: Option<RecommendedWatcher>,
+    inbox_queued: Arc<AtomicBool>,
+    inbox_error: Option<String>,
+    latest: Snapshot,
+    home: Option<PathBuf>,
     archive: Archive,
     watcher: Option<RecommendedWatcher>,
     wake: mpsc::Sender<Wake>,
@@ -326,7 +338,18 @@ impl Collector {
         control: Arc<CollectionControl>,
         data_dir: PathBuf,
     ) -> Self {
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let (inbox, inbox_error) = match crate::setup::Inbox::open(&data_dir, home.as_deref()) {
+            Ok(inbox) => (Some(inbox), None),
+            Err(e) => (None, Some(format!("연결 요청 폴더 확인 필요 · {e}"))),
+        };
         Self {
+            inbox,
+            inbox_error,
+            home,
+            inbox_watcher: None,
+            inbox_queued: Default::default(),
+            latest: Snapshot::default(),
             archive,
             watcher: None,
             wake,
@@ -356,17 +379,22 @@ impl Collector {
         })
     }
 
-    fn update_watches(&mut self, active: &HashSet<PathBuf>) -> BTreeMap<PathBuf, String> {
+    fn update_watches(&mut self, sources: &[Source]) -> BTreeMap<PathBuf, String> {
         let mut errors = BTreeMap::new();
         let identity = |path: &Path| -> Result<(u64, u64)> {
             let metadata = crate::ingest::open_root(path)?.metadata()?;
             Ok((metadata.dev(), metadata.ino()))
         };
         let mut desired = HashMap::new();
-        for path in active {
-            match identity(path) {
-                Ok(id) => {
-                    desired.insert(path.clone(), id);
+        for source in sources.iter().filter(|s| s.enabled) {
+            let path = &source.path;
+            match self
+                .archive
+                .open_collection_root(source)
+                .and_then(|dir| Ok(dir.metadata()?))
+            {
+                Ok(meta) => {
+                    desired.insert(path.clone(), (meta.dev(), meta.ino()));
                 }
                 Err(e) => {
                     errors.insert(path.clone(), format!("폴더 경로 확인 필요 · {e:#}"));
@@ -428,7 +456,54 @@ impl Collector {
         errors
     }
 
+    fn watch_inbox(&mut self) -> notify::Result<()> {
+        let Some(inbox) = &self.inbox else {
+            return Ok(());
+        };
+        let queued = self.inbox_queued.clone();
+        let wake = self.wake.clone();
+        let mut watcher =
+            notify::recommended_watcher(move |event: notify::Result<notify::Event>| match event {
+                Ok(event) if !matches!(event.kind, EventKind::Access(_)) => {
+                    if !queued.swap(true, Ordering::AcqRel) {
+                        let _ = wake.send(Wake::InboxChanged);
+                    }
+                }
+                Err(_) => {
+                    let _ = wake.send(Wake::InboxWatchError);
+                }
+                _ => (),
+            })?;
+        watcher.watch(inbox.path(), RecursiveMode::NonRecursive)?;
+        self.inbox_watcher = Some(watcher);
+        Ok(())
+    }
+
+    fn read_inbox(&mut self) -> bool {
+        let old_requests = std::mem::take(&mut self.latest.source_requests);
+        let old_errors = std::mem::take(&mut self.latest.setup_errors);
+        if let Some(inbox) = &self.inbox {
+            match inbox.reconcile(&mut self.archive) {
+                Ok((requests, errors)) => {
+                    self.latest.source_requests = requests;
+                    self.latest.setup_errors = errors;
+                }
+                Err(e) => self
+                    .latest
+                    .setup_errors
+                    .push(format!("연결 요청 확인 필요 · {e}")),
+            }
+        }
+        self.latest.setup_errors.extend(self.inbox_error.clone());
+        old_requests != self.latest.source_requests || old_errors != self.latest.setup_errors
+    }
+
     fn run(&mut self, rx: mpsc::Receiver<Wake>) {
+        if self.watch_inbox().is_err() {
+            self.inbox_error =
+                Some("연결 요청 감시를 시작하지 못했습니다. 다시 확인을 눌러 주세요.".into());
+        }
+        self.read_inbox();
         self.scan(false);
         let mut fallback = Instant::now() + FALLBACK;
         let mut burst: Option<(Instant, Instant)> = None;
@@ -444,6 +519,15 @@ impl Collector {
                 continue;
             }
             match rx.recv_timeout(deadline - now) {
+                Ok(wake @ (Wake::InboxChanged | Wake::InboxWatchError)) => {
+                    if matches!(wake, Wake::InboxWatchError) {
+                        self.inbox_error = Some("연결 요청 변경 감지 오류".into());
+                    }
+                    self.inbox_queued.store(false, Ordering::Release);
+                    if self.read_inbox() {
+                        self.events.post(Event::Collected(self.latest.clone()));
+                    }
+                }
                 Ok(Wake::Changed) => {
                     self.queued.store(false, Ordering::Release);
                     let now = Instant::now();
@@ -457,9 +541,26 @@ impl Collector {
                 Ok(Wake::Command(cmd)) => {
                     let force = matches!(cmd, Command::Rescan);
                     let updated = match cmd {
-                        Command::Register(provider, path) => {
-                            self.archive.add_source(provider, &path).map(|_| ())
+                        Command::Register(candidate) => {
+                            let result = candidate
+                                .register(&mut self.archive, &self.data_dir, self.home.as_deref())
+                                .context(
+                                    "폴더를 연결하지 못했습니다. 형식 확인을 다시 눌러 주세요.",
+                                )
+                                .map(|_| ())
+                                .map_err(|error| format!("{error:#}"));
+                            self.events.post(Event::RegistrationFinished(result));
+                            Ok(())
                         }
+                        Command::ReviewSourceRequest { id, accept } => self
+                            .inbox
+                            .as_ref()
+                            .ok_or_else(|| anyhow::anyhow!("연결 요청 폴더를 열 수 없습니다."))
+                            .and_then(|inbox| inbox.resolve(&id, accept, &mut self.archive))
+                            .and_then(|request| match request.error {
+                                Some(e) => Err(anyhow::anyhow!(e)),
+                                None => Ok(()),
+                            }),
                         Command::SetEnabled(id, enabled) => {
                             let result = self.archive.set_source_enabled(id, enabled);
                             if !enabled {
@@ -472,6 +573,7 @@ impl Collector {
                     if let Err(e) = updated {
                         self.events.post(Event::Error(format!("{e:#}")));
                     }
+                    self.read_inbox();
                     self.scan(force);
                     burst = None;
                     fallback = Instant::now() + FALLBACK;
@@ -485,19 +587,17 @@ impl Collector {
     fn scan(&mut self, force: bool) {
         self.events.post(Event::Collecting);
         match self.reconcile(force) {
-            Ok(snapshot) => self.events.post(Event::Collected(snapshot)),
+            Ok(snapshot) => {
+                self.latest = snapshot;
+                self.events.post(Event::Collected(self.latest.clone()));
+            }
             Err(e) => self.events.post(Event::Error(format!("{e:#}"))),
         }
     }
 
     fn reconcile(&mut self, force: bool) -> Result<Snapshot> {
         let sources = self.archive.sources()?;
-        let active: HashSet<_> = sources
-            .iter()
-            .filter(|s| s.enabled)
-            .map(|s| s.path.clone())
-            .collect();
-        let watch_errors = self.update_watches(&active);
+        let watch_errors = self.update_watches(&sources);
         let mut failures = HashMap::new();
         for source in sources.iter().filter(|s| s.enabled) {
             if self.control.interrupted() {
@@ -523,6 +623,8 @@ impl Collector {
             }
         }
         Ok(Snapshot {
+            source_requests: self.latest.source_requests.clone(),
+            setup_errors: self.latest.setup_errors.clone(),
             sources,
             watching: self.watched.keys().cloned().collect(),
             watch_errors,

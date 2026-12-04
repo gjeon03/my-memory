@@ -2,6 +2,7 @@ use anyhow::Result;
 use rusqlite::{OptionalExtension, Row, params};
 use std::{io, path::PathBuf};
 
+use crate::ingest::LEGACY_IMPORT_SESSION_ID_PREFIX;
 use crate::semantic::{SemanticBatch, SemanticCursor, SemanticDocument};
 use crate::{Archive, Message, Provider, SearchHit, Session, SessionFilter, Source};
 
@@ -21,8 +22,20 @@ fn provider(row: &Row<'_>, i: usize) -> rusqlite::Result<Provider> {
     })
 }
 
-const SESSION_COLUMNS: &str = "s.id,s.provider,s.native_id,s.title,s.project,s.started_at,s.updated_at,s.message_count,
-    EXISTS(SELECT 1 FROM session sibling WHERE sibling.provider=s.provider AND sibling.native_id=s.native_id AND sibling.id<>s.id)";
+pub(crate) fn session_conflict() -> String {
+    format!(
+        "EXISTS(SELECT 1 FROM session sibling
+                WHERE sibling.provider=s.provider AND sibling.native_id=s.native_id AND sibling.id<>s.id
+                AND (instr(sibling.id,'{LEGACY_IMPORT_SESSION_ID_PREFIX}')=1)=(instr(s.id,'{LEGACY_IMPORT_SESSION_ID_PREFIX}')=1))"
+    )
+}
+
+fn session_columns() -> String {
+    format!(
+        "s.id,s.provider,s.native_id,s.title,s.project,s.started_at,s.updated_at,s.message_count,{}",
+        session_conflict()
+    )
+}
 const FILTER: &str = "(?1 IS NULL OR s.provider=?1) AND (?2 IS NULL OR s.project=?2)
     AND (?3 IS NULL OR instr(lower(s.title),lower(?3))>0)";
 const MESSAGE_COLUMNS: &str = "m.id,m.session_id,m.sequence,m.role,m.body,m.timestamp,m.model";
@@ -63,9 +76,10 @@ impl Archive {
         limit: usize,
     ) -> Result<SemanticBatch> {
         let mut stmt = self.db.prepare_cached(&format!(
-            "SELECT {SESSION_COLUMNS},{MESSAGE_COLUMNS},m.rowid
+            "SELECT {},{MESSAGE_COLUMNS},m.rowid
              FROM message m JOIN session s ON s.id=m.session_id
-             WHERE {FILTER} AND m.rowid>?4 ORDER BY m.rowid LIMIT ?5"
+             WHERE {FILTER} AND m.rowid>?4 ORDER BY m.rowid LIMIT ?5",
+            session_columns()
         ))?;
         let mut rows = stmt.query(params![
             filter.provider.map(Provider::as_str),
@@ -102,8 +116,9 @@ impl Archive {
         message_id: &str,
     ) -> Result<Option<SemanticDocument>> {
         let mut stmt = self.db.prepare_cached(&format!(
-            "SELECT {SESSION_COLUMNS},{MESSAGE_COLUMNS}
-             FROM message m JOIN session s ON s.id=m.session_id WHERE {FILTER} AND m.id=?4"
+            "SELECT {},{MESSAGE_COLUMNS}
+             FROM message m JOIN session s ON s.id=m.session_id WHERE {FILTER} AND m.id=?4",
+            session_columns()
         ))?;
         Ok(stmt
             .query_row(
@@ -140,8 +155,9 @@ impl Archive {
 
     pub fn sessions(&self, filter: &SessionFilter) -> Result<Vec<Session>> {
         let mut stmt = self.db.prepare(&format!(
-            "SELECT {SESSION_COLUMNS} FROM session s
-            WHERE {FILTER} ORDER BY s.updated_at DESC,s.id"
+            "SELECT {} FROM session s
+            WHERE {FILTER} ORDER BY s.updated_at DESC,s.id",
+            session_columns()
         ))?;
         let rows = stmt.query_map(
             params![
@@ -183,10 +199,11 @@ impl Archive {
         };
         let phrase = indexed.then(|| format!("\"{}\"", query.replace('"', "\"\"")));
         let mut stmt = self.db.prepare(&format!(
-            "SELECT {SESSION_COLUMNS},{MESSAGE_COLUMNS}
+            "SELECT {},{MESSAGE_COLUMNS}
             FROM message m JOIN session s ON s.id=m.session_id WHERE {FILTER}
             AND {predicate} AND instr(lower(m.body),lower(?4))>0
-            ORDER BY s.updated_at DESC,s.id,m.sequence LIMIT ?5"
+            ORDER BY s.updated_at DESC,s.id,m.sequence LIMIT ?5",
+            session_columns()
         ))?;
         let rows = stmt.query_map(
             params![

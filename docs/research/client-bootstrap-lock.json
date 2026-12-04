@@ -1,0 +1,35 @@
+{
+  "checked_on": "2026-11-30",
+  "package": "toml_edit",
+  "version": "0.25.18+spec-1.1.0",
+  "revision": "22ef745e668f5a6d25ca3d56063e7408aff73755",
+  "package_checksum": "1ec6e78bd70db9420d8d212fa9dc97f116448a1ceff5d00eabb991d407e21396",
+  "license": "MIT OR Apache-2.0",
+  "selected_license": "MIT",
+  "license_sha256": "6efb0476a1cc085077ed49357026d8c173bf33017278ef440f222fb9cbcb66e6",
+  "license_file": "docs/licenses/toml_edit-0.25.18-LICENSE-MIT.txt",
+  "sources": [
+    "https://code.claude.com/docs/en/mcp",
+    "https://code.claude.com/docs/en/skills",
+    "https://learn.chatgpt.com/docs/extend/mcp?surface=cli",
+    "https://learn.chatgpt.com/docs/build-skills"
+  ],
+  "local_evidence": [
+    "claude mcp add --help",
+    "codex mcp add --help",
+    "codex mcp get --help"
+  ],
+  "real_client_configuration_modified": false,
+  "additional_dependencies": [
+    {
+      "package": "toml_writer",
+      "version": "1.2.0+spec-1.1.0",
+      "revision": "8ffe3c590d69fab440fedb2ebb396ae1596c3e34",
+      "package_checksum": "009dbb7700f11c55ef83aebbe4c0e9cf1f1ac0844bd8d6f00dc38f302026e13a",
+      "license": "MIT OR Apache-2.0",
+      "selected_license": "MIT",
+      "license_file": "docs/licenses/toml_writer-1.2.0-LICENSE-MIT.txt",
+      "license_sha256": "6efb0476a1cc085077ed49357026d8c173bf33017278ef440f222fb9cbcb66e6"
+    }
+  ]
+}

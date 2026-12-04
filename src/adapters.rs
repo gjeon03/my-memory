@@ -29,6 +29,15 @@ pub(crate) struct Entry {
 
 impl Entry {
     fn new(role: &str, body: String, row: &Value, line: usize) -> Self {
+        Self::from_text(role, body, field(row, "timestamp"), line)
+    }
+
+    pub(crate) fn from_text(
+        role: &str,
+        body: String,
+        timestamp: Option<String>,
+        line: usize,
+    ) -> Self {
         let mut hash = Sha256::new();
         hash.update(role);
         hash.update([0]);
@@ -36,7 +45,7 @@ impl Entry {
         Self {
             role: role.into(),
             body,
-            timestamp: field(row, "timestamp"),
+            timestamp,
             model: None,
             native_id: None,
             line,

@@ -19,8 +19,15 @@ const DIR: OFlags = OFlags::RDONLY
 
 pub(crate) fn open_root(path: &Path) -> Result<File> {
     ensure!(path.is_absolute(), "expected a registered absolute path");
-    let mut dir = File::open("/")?;
+    open_components(File::open("/")?, path)
+}
+
+pub(crate) fn open_components(mut dir: File, path: &Path) -> Result<File> {
     for component in path.components() {
+        ensure!(
+            component != Component::ParentDir,
+            "parent traversal is not allowed"
+        );
         if let Component::Normal(name) = component {
             dir = fs::openat(&dir, name, DIR, Mode::empty())?.into();
         }
@@ -79,7 +86,7 @@ impl Archive {
             report.interrupted = true;
             return Ok(report);
         }
-        let scanned = open_root(&source.path).and_then(|dir| {
+        let scanned = self.open_collection_root(&source).and_then(|dir| {
             self.scan_dir(
                 &dir,
                 Path::new(""),
@@ -288,6 +295,9 @@ fn compatible(tx: &Transaction<'_>, id: &str, parsed: &Transcript) -> Result<boo
     Ok(true)
 }
 
+// Keep legacy v2 import IDs separate from native sessions that share a provider and native ID.
+pub(crate) const LEGACY_IMPORT_SESSION_ID_PREFIX: &str = "pinloom-";
+
 fn persist_session(
     tx: &Transaction<'_>,
     provider: Provider,
@@ -299,11 +309,18 @@ fn persist_session(
     };
     let mut candidates = tx.prepare_cached(
         "SELECT id,message_count FROM session WHERE provider=?1 AND native_id=?2
+        AND instr(id,?4)<>1
         ORDER BY (id IS ?3) DESC,message_count DESC,id",
     )?;
-    let rows = candidates.query_map(params![provider.as_str(), native, attached], |r| {
-        Ok((r.get::<_, String>(0)?, crate::query::count(r, 1)?))
-    })?;
+    let rows = candidates.query_map(
+        params![
+            provider.as_str(),
+            native,
+            attached,
+            LEGACY_IMPORT_SESSION_ID_PREFIX
+        ],
+        |r| Ok((r.get::<_, String>(0)?, crate::query::count(r, 1)?)),
+    )?;
     let mut existing = None;
     let mut conflict = false;
     for row in rows {
@@ -325,7 +342,7 @@ fn persist_session(
                     hash.update(&entry.digest);
                 }
             }
-            let id = format!("{}-{:x}", provider, hash.finalize());
+            let id = format!("{provider}-{:x}", hash.finalize());
             tx.execute(
                 "INSERT INTO session(id,provider,native_id,title) VALUES(?,?,?,?)",
                 params![id, provider.as_str(), native, native],
